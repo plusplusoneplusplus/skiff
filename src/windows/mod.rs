@@ -4,19 +4,14 @@ mod cleanup;
 mod clickonce;
 #[cfg_attr(not(all(target_os = "windows", target_arch = "x86_64")), allow(dead_code))]
 mod download;
-#[cfg_attr(not(all(target_os = "windows", target_arch = "x86_64")), allow(dead_code))]
-mod history;
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+use skiff::history;
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
 mod host;
 #[cfg_attr(not(all(target_os = "windows", target_arch = "x86_64")), allow(dead_code))]
 mod protocol;
 
-#[cfg(all(test, target_os = "windows", target_arch = "x86_64"))]
-extern crate self as windows_core;
-#[cfg(all(test, target_os = "windows", target_arch = "x86_64"))]
-pub use windows::core::*;
-
-fn main() {
+pub fn run() {
     if let Some(argument) = std::env::args().nth(1) {
         if argument == "--clickonce" || argument == "--clickonce-check" {
             clickonce::run(argument == "--clickonce-check");
@@ -32,7 +27,7 @@ fn main() {
     {
         protocol::emit(serde_json::json!({
             "available": false, "reason": "unsupported-platform",
-            "message": "WebView2 requires Windows x64. Select Electron in Desktop Preferences."
+            "message": "WebView2 requires Windows x64."
         }));
     }
 }

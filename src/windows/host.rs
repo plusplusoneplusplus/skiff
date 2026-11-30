@@ -1,4 +1,4 @@
-use crate::{
+use crate::windows::{
     cleanup::complete_cleanup,
     history::HistoryNavigation,
     protocol::{self, allowed_url, allowed_view_id, Bounds, Command},
@@ -279,7 +279,7 @@ impl View {
                     72,
                     30,
                     Some(self.window),
-                    Some(HMENU(1usize as *mut _)),
+                    Some(HMENU(std::ptr::without_provenance_mut(1))),
                     None,
                     None,
                 ) {
@@ -884,7 +884,7 @@ pub fn run() -> HostResult<()> {
         .read(true)
         .write(true)
         .share_mode(0)
-        .open(Path::new(&profile).join(".coc-profile-lock"))
+        .open(Path::new(&profile).join(".skiff-profile-lock"))
     {
         Ok(lock) => lock,
         Err(error) => {
@@ -897,7 +897,7 @@ pub fn run() -> HostResult<()> {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
         let class = WNDCLASSW {
             lpfnWndProc: Some(window_proc),
-            lpszClassName: w!("CoCBrowserHost"),
+            lpszClassName: w!("SkiffBrowserHost"),
             hbrBackground: GetSysColorBrush(COLOR_WINDOW),
             ..Default::default()
         };
@@ -1516,7 +1516,7 @@ fn start_controller(state: &State, command: Command, popup: Option<PopupRequest>
     let window = match unsafe {
         CreateWindowExW(
             Default::default(),
-            w!("CoCBrowserHost"),
+            w!("SkiffBrowserHost"),
             w!("Browser"),
             style,
             frame.left,
@@ -1806,11 +1806,11 @@ fn wire_view(view: &Rc<View>, state: &State) -> Result<()> {
                     if !redirected.as_bool() {
                         *view.activation_url.borrow_mut() = Some(url.clone());
                     }
-                    if crate::clickonce::deployment_url(&url) {
+                    if crate::windows::clickonce::deployment_url(&url) {
                         args.SetCancel(true)?;
                         view.history.borrow_mut().invalidate();
                         let original = view.activation_url.borrow().clone()
-                            .filter(|value| crate::clickonce::valid_url(value))
+                            .filter(|value| crate::windows::clickonce::valid_url(value))
                             .unwrap_or_else(|| url.clone());
                         protocol::emit(json!({ "event": "application", "viewId": view.id, "kind": "navigation", "url": original, "deploymentUrl": url }));
                         view.push();
@@ -1971,20 +1971,28 @@ fn wire_view(view: &Rc<View>, state: &State) -> Result<()> {
             &mut token,
         )?;
         let weak = Rc::downgrade(view);
-        view.webview.add_ProcessFailed(&ProcessFailedEventHandler::create(Box::new(move |_, args| {
-            if let Some(view) = weak.upgrade() {
-                let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED;
-                if let Some(args) = args { let _ = args.ProcessFailedKind(&mut kind); }
-                if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED {
-                    if let Some(host) = view.host.upgrade() {
-                        let downloads = host.borrow().downloads.clone();
-                        native_downloads::fail_all(&downloads);
+        view.webview.add_ProcessFailed(
+            &ProcessFailedEventHandler::create(Box::new(move |_, args| {
+                if let Some(view) = weak.upgrade() {
+                    let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED;
+                    if let Some(args) = args {
+                        let _ = args.ProcessFailedKind(&mut kind);
                     }
+                    if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED {
+                        if let Some(host) = view.host.upgrade() {
+                            let downloads = host.borrow().downloads.clone();
+                            native_downloads::fail_all(&downloads);
+                        }
+                    }
+                    view.fail(
+                        "runtime-crashed",
+                        format!("WebView2 process failed ({}). Retry.", kind.0),
+                    );
                 }
-                view.fail("runtime-crashed", format!("WebView2 process failed ({}). Retry or select Electron in Desktop Preferences.", kind.0));
-            }
-            Ok(())
-        })), &mut token)?;
+                Ok(())
+            })),
+            &mut token,
+        )?;
         let weak = Rc::downgrade(view);
         view.controller.add_GotFocus(
             &FocusChangedEventHandler::create(Box::new(move |_, _| {
@@ -2016,11 +2024,11 @@ fn wire_view(view: &Rc<View>, state: &State) -> Result<()> {
                         let mut mime = PWSTR::null();
                         operation.MimeType(&mut mime)?;
                         let mime = CoTaskMemPWSTR::from(mime).to_string();
-                        if crate::clickonce::deployment_download(&url, &mime) {
+                        if crate::windows::clickonce::deployment_download(&url, &mime) {
                             let original = view.activation_url.borrow().clone()
                                 .filter(|value| view.history.borrow().loading()
                                     && *view.requested.borrow() == url
-                                    && crate::clickonce::valid_url(value))
+                                    && crate::windows::clickonce::valid_url(value))
                                 .unwrap_or_else(|| url.clone());
                             view.history.borrow_mut().invalidate();
                             protocol::emit(json!({ "event": "application", "viewId": view.id, "kind": "download", "url": original, "deploymentUrl": url, "mimeType": mime }));
@@ -2170,7 +2178,7 @@ fn wire_view(view: &Rc<View>, state: &State) -> Result<()> {
                 let mut url = PWSTR::null();
                 args.Uri(&mut url)?;
                 let url = CoTaskMemPWSTR::from(url).to_string();
-                if view.click_once_enabled && crate::clickonce::deployment_url(&url) {
+                if view.click_once_enabled && crate::windows::clickonce::deployment_url(&url) {
                     protocol::emit(json!({ "event": "application", "viewId": view.id, "kind": "new-window", "url": url }));
                     return Ok(());
                 }

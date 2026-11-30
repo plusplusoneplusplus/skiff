@@ -1,8 +1,8 @@
-use crate::frames::{self, FrameEvent, FrameMessage, FrameTracker};
-use crate::history::HistoryNavigation;
-use crate::overlay::{self, Frame, PanelMode, Placement};
-use crate::protocol::{self, Command};
-use crate::{profile, protocol::availability};
+use crate::macos::frames::{self, FrameEvent, FrameMessage, FrameTracker};
+use crate::macos::history::HistoryNavigation;
+use crate::macos::overlay::{self, Frame, PanelMode, Placement};
+use crate::macos::protocol::{self, Command};
+use crate::macos::{profile, protocol::availability};
 use block2::RcBlock;
 use dispatch2::{DispatchQueue, DispatchTime};
 use objc2::rc::Retained;
@@ -122,7 +122,7 @@ define_class!(
     /// after an explicit focus. It never becomes main, so it never activates the helper.
     #[unsafe(super(NSPanel, NSWindow, NSResponder, objc2_foundation::NSObject))]
     #[thread_kind = MainThreadOnly]
-    #[name = "CocBrowserPanel"]
+    #[name = "SkiffBrowserPanel"]
     #[ivars = PanelIvars]
     struct BrowserPanel;
 
@@ -195,7 +195,7 @@ define_class!(
     /// resolves the view per callback, so a closed view's late callbacks are dropped.
     #[unsafe(super(NSObject))]
     #[thread_kind = MainThreadOnly]
-    #[name = "CocBrowserNavigationDelegate"]
+    #[name = "SkiffBrowserNavigationDelegate"]
     #[ivars = DelegateIvars]
     struct NavigationDelegate;
 
@@ -370,7 +370,7 @@ define_class!(
     /// the message's web view (popups share their opener's content controller).
     #[unsafe(super(NSObject))]
     #[thread_kind = MainThreadOnly]
-    #[name = "CocBrowserFrameMessages"]
+    #[name = "SkiffBrowserFrameMessages"]
     struct FrameMessages;
 
     unsafe impl NSObjectProtocol for FrameMessages {}
@@ -1016,9 +1016,9 @@ impl View {
             #[allow(deprecated)]
             let leaf = unsafe { self.webview.serverTrust() }
                 .and_then(|trust| unsafe { trust.certificate_at_index(0) });
-            if let Some(certificate) =
-                leaf.and_then(|leaf| crate::certificate::summary(&unsafe { leaf.data() }.to_vec()))
-            {
+            if let Some(certificate) = leaf.and_then(|leaf| {
+                crate::macos::certificate::summary(&unsafe { leaf.data() }.to_vec())
+            }) {
                 facts["certificate"] = certificate;
             }
         }
