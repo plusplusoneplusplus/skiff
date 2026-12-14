@@ -1,12 +1,11 @@
 //! Skiff: reusable browser contracts and a standalone native browser helper.
 //!
-//! Build or install the helper from this directory with `cargo build --release`
-//! or `cargo install --path .`. This directory can be copied outside its parent
-//! workspace; the manifest has no workspace metadata or sibling dependencies.
+//! Build or install the helper from the repository root with
+//! `cargo build --release` or `cargo install --path .`.
 //!
-//! Rust hosts can depend on `skiff = { path = "/path/to/skiff",
-//! default-features = false }` to use the shared contracts without native UI
-//! dependencies. The default `native-host` feature also builds the `skiff` binary.
+//! Rust hosts can depend on `skiff = { git =
+//! "https://github.com/plusplusoneplusplus/skiff", default-features = false }`
+//! to use the shared contracts without native UI dependencies. The default `native-host` feature also builds the `skiff` binary.
 //!
 //! Launch `skiff <absolute-profile-directory>` with piped stdin/stdout. The
 //! profile must have one owner; its lock is released when the process exits.

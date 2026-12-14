@@ -5,6 +5,7 @@ edition = "2021"
 license = "MIT"
 publish = false
 description = "Native browser helper with platform-selected WebView2 and WKWebView backends"
+repository = "https://github.com/plusplusoneplusplus/skiff"
 
 [[bin]]
 name = "skiff"
