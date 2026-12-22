@@ -6,15 +6,15 @@ use crate::macos::{profile, protocol::availability};
 use block2::RcBlock;
 use dispatch2::{DispatchQueue, DispatchTime};
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, ProtocolObject};
+use objc2::runtime::{AnyObject, Bool, ProtocolObject};
 use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadMarker, MainThreadOnly, Message};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy,
     NSApplicationDidChangeScreenParametersNotification, NSAutoresizingMaskOptions,
     NSBackingStoreType, NSBitmapImageFileType, NSBitmapImageRep, NSButton, NSDeviceRGBColorSpace,
     NSEvent, NSEventModifierFlags, NSEventType, NSFloatingWindowLevel, NSGraphicsContext, NSImage,
-    NSImageCompressionFactor, NSNormalWindowLevel, NSPanel, NSResponder, NSScreen, NSTextField,
-    NSView, NSWindow, NSWindowCollectionBehavior, NSWindowDelegate,
+    NSImageCompressionFactor, NSMenuItem, NSNormalWindowLevel, NSPanel, NSResponder, NSScreen,
+    NSTextField, NSView, NSWindow, NSWindowCollectionBehavior, NSWindowDelegate,
     NSWindowDidBecomeKeyNotification, NSWindowDidResignKeyNotification, NSWindowNumberListOptions,
     NSWindowOrderingMode, NSWindowStyleMask, NSWorkspace,
     NSWorkspaceActiveSpaceDidChangeNotification, NSWorkspaceDidActivateApplicationNotification,
@@ -22,18 +22,19 @@ use objc2_app_kit::{
 use objc2_core_foundation::CGPoint;
 use objc2_core_graphics::{CGEvent, CGScrollEventUnit};
 use objc2_foundation::{
-    NSDataBase64EncodingOptions, NSDictionary, NSError, NSHTTPURLResponse, NSJSONSerialization,
-    NSJSONWritingOptions, NSKeyValueChangeKey, NSKeyValueObservingOptions, NSNotification,
-    NSNotificationCenter, NSNull, NSNumber, NSObject, NSObjectNSKeyValueObserverRegistration,
-    NSObjectProtocol, NSOperationQueue, NSPoint, NSProcessInfo, NSRect, NSSize, NSString,
-    NSURLRequest, NSURL, NSUUID,
+    NSArray, NSDataBase64EncodingOptions, NSDictionary, NSError, NSHTTPURLResponse,
+    NSJSONSerialization, NSJSONWritingOptions, NSKeyValueChangeKey, NSKeyValueObservingOptions,
+    NSNotification, NSNotificationCenter, NSNull, NSNumber, NSObject,
+    NSObjectNSKeyValueObserverRegistration, NSObjectProtocol, NSOperationQueue, NSPoint,
+    NSProcessInfo, NSRect, NSSize, NSString, NSURLAuthenticationChallenge, NSURLCredential,
+    NSURLRequest, NSURLSessionAuthChallengeDisposition, NSURL, NSUUID,
 };
 use objc2_web_kit::{
     WKContentWorld, WKDownload, WKFrameInfo, WKNavigation, WKNavigationAction,
     WKNavigationActionPolicy, WKNavigationDelegate, WKNavigationResponse,
-    WKNavigationResponsePolicy, WKNavigationType, WKScriptMessage, WKScriptMessageHandler,
-    WKSnapshotConfiguration, WKUIDelegate, WKUserContentController, WKUserScript,
-    WKUserScriptInjectionTime, WKWebView, WKWebViewConfiguration, WKWebsiteDataStore,
+    WKNavigationResponsePolicy, WKNavigationType, WKOpenPanelParameters, WKScriptMessage,
+    WKScriptMessageHandler, WKSnapshotConfiguration, WKUIDelegate, WKUserContentController,
+    WKUserScript, WKUserScriptInjectionTime, WKWebView, WKWebViewConfiguration, WKWebsiteDataStore,
     WKWindowFeatures,
 };
 use serde_json::json;
@@ -45,7 +46,9 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
 
+mod dialogs;
 mod downloads;
+mod find;
 
 pub type HostResult<T> = Result<T, Box<dyn std::error::Error>>;
 
@@ -82,6 +85,7 @@ pub fn run() -> HostResult<()> {
     let app = NSApplication::sharedApplication(mtm);
     // An accessory app has no Dock icon or menu bar and never activates on its own.
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+    dialogs::install_edit_menu(&app, mtm);
     std::thread::spawn(|| {
         let mut input = io::stdin().lock();
         loop {
@@ -145,7 +149,17 @@ define_class!(
         // Cmd chords reach the window before the web view; unmatched ones go to the page.
         #[unsafe(method(performKeyEquivalent:))]
         fn perform_key_equivalent(&self, event: &NSEvent) -> bool {
-            self.key_event(event) || unsafe { msg_send![super(self), performKeyEquivalent: event] }
+            // WebKit hands a key the page ignored back to the app. A synthesized one stops
+            // here, or an agent's Cmd+V would run again through the Edit menu.
+            synthesized_key(event) || self.key_event(event) || unsafe { msg_send![super(self), performKeyEquivalent: event] }
+        }
+
+        /// The Find items of the Edit menu; the item's tag is the action.
+        #[unsafe(method(findInPage:))]
+        fn find_in_page(&self, item: &NSMenuItem) {
+            if let Some(view) = self.view() {
+                view.find(find::FindAction::from_tag(item.tag()));
+            }
         }
 
         #[unsafe(method(sendEvent:))]
@@ -158,6 +172,9 @@ define_class!(
                 NSEventType::LeftMouseDown | NSEventType::RightMouseDown | NSEventType::OtherMouseDown
             ) {
                 self.ivars().key_allowed.set(true);
+            }
+            if synthesized_key(event) {
+                return;
             }
             unsafe { msg_send![super(self), sendEvent: event] }
         }
@@ -176,10 +193,13 @@ impl BrowserPanel {
         unsafe { msg_send![super(self), isKeyWindow] }
     }
 
+    fn view(&self) -> Option<Rc<View>> {
+        let id = self.ivars().view_id.get()?;
+        VIEWS.with(|views| views.borrow().get(id).cloned())
+    }
+
     fn key_event(&self, event: &NSEvent) -> bool {
-        let id = self.ivars().view_id.get();
-        let view = id.and_then(|id| VIEWS.with(|views| views.borrow().get(id).cloned()));
-        view.is_some_and(|view| view.key_event(event))
+        self.view().is_some_and(|view| view.key_event(event))
     }
 }
 
@@ -285,6 +305,7 @@ define_class!(
         fn did_commit(&self, _web_view: &WKWebView, _navigation: Option<&WKNavigation>) {
             self.with_view(|view| {
                 view.provisional.set(false);
+                view.end_find();
                 *view.committed_url.borrow_mut() = url_string(unsafe { view.webview.URL() }.as_deref());
                 view.history.borrow_mut().source_changed(true);
                 view.push();
@@ -306,6 +327,16 @@ define_class!(
             self.with_view(|view| view.completed(navigation, Some(error)));
         }
 
+        #[unsafe(method(webView:didReceiveAuthenticationChallenge:completionHandler:))]
+        fn challenge(
+            &self,
+            _web_view: &WKWebView,
+            challenge: &NSURLAuthenticationChallenge,
+            handler: &block2::DynBlock<dyn Fn(NSURLSessionAuthChallengeDisposition, *mut NSURLCredential)>,
+        ) {
+            self.page_sign_in(challenge, handler);
+        }
+
         #[unsafe(method(webViewWebContentProcessDidTerminate:))]
         fn did_terminate(&self, _web_view: &WKWebView) {
             self.with_view(|view| view.fail("runtime-crashed", "Browser page crashed. Reload to recover."));
@@ -313,6 +344,39 @@ define_class!(
     }
 
     unsafe impl WKUIDelegate for NavigationDelegate {
+        #[unsafe(method(webView:runJavaScriptAlertPanelWithMessage:initiatedByFrame:completionHandler:))]
+        fn alert_panel(&self, _web_view: &WKWebView, message: &NSString, frame: &WKFrameInfo, handler: &block2::DynBlock<dyn Fn()>) {
+            self.page_message(message, frame, handler);
+        }
+
+        #[unsafe(method(webView:runJavaScriptConfirmPanelWithMessage:initiatedByFrame:completionHandler:))]
+        fn confirm_panel(&self, _web_view: &WKWebView, message: &NSString, frame: &WKFrameInfo, handler: &block2::DynBlock<dyn Fn(Bool)>) {
+            self.page_confirm(message, frame, handler);
+        }
+
+        #[unsafe(method(webView:runJavaScriptTextInputPanelWithPrompt:defaultText:initiatedByFrame:completionHandler:))]
+        fn prompt_panel(
+            &self,
+            _web_view: &WKWebView,
+            prompt: &NSString,
+            default: Option<&NSString>,
+            frame: &WKFrameInfo,
+            handler: &block2::DynBlock<dyn Fn(*mut NSString)>,
+        ) {
+            self.page_prompt(prompt, default, frame, handler);
+        }
+
+        #[unsafe(method(webView:runOpenPanelWithParameters:initiatedByFrame:completionHandler:))]
+        fn open_panel(
+            &self,
+            _web_view: &WKWebView,
+            parameters: &WKOpenPanelParameters,
+            _frame: &WKFrameInfo,
+            handler: &block2::DynBlock<dyn Fn(*mut NSArray<NSURL>)>,
+        ) {
+            self.page_upload(parameters, handler);
+        }
+
         #[unsafe(method_id(webView:createWebViewWithConfiguration:forNavigationAction:windowFeatures:))]
         fn create_web_view(
             &self,
@@ -526,6 +590,9 @@ struct View {
     popup: bool,
     panel: Retained<BrowserPanel>,
     webview: Retained<WKWebView>,
+    /// The window's content: the page and the bars above it.
+    container: Retained<NSView>,
+    find_bar: RefCell<Option<Retained<find::FindBar>>>,
     delegate: Retained<NavigationDelegate>,
     parent_window: Cell<Option<isize>>,
     placement: Cell<Placement>,
@@ -565,6 +632,8 @@ struct View {
     /// The control turn driving this popup; its "AI controlling" bar shows while set.
     control_turn: RefCell<Option<String>>,
     control_bar: RefCell<Option<Retained<NSView>>>,
+    /// Page dialogs waiting for the user.
+    dialogs: RefCell<Vec<dialogs::Dialog>>,
 }
 
 struct HeldGate {
@@ -728,6 +797,8 @@ impl View {
             "windowNumber": self.panel.windowNumber(),
             "parentOnActiveSpace": self.placement.get().parent_on_active_space,
             "controlBar": self.control_bar.borrow().as_ref().is_some_and(|bar| !bar.isHidden()),
+            "findBar": self.find_bar.borrow().is_some(),
+            "dialogs": self.dialogs.borrow().len(),
             "pageHeight": self.webview.frame().size.height,
         })
     }
@@ -745,7 +816,6 @@ impl View {
         if !protocol::allowed_control_turn(turn.as_deref()) {
             return Err("Invalid control turn.");
         }
-        let content = self.panel.contentView().ok_or("Popup window has no content.")?;
         if turn.is_some() && self.control_bar.borrow().is_none() {
             let bar = NSView::initWithFrame(NSView::alloc(mtm), NSRect::ZERO);
             bar.setAutoresizingMask(
@@ -766,18 +836,19 @@ impl View {
             button.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin);
             bar.addSubview(&label);
             bar.addSubview(&button);
-            content.addSubview(&bar);
+            self.container.addSubview(&bar);
             *self.control_bar.borrow_mut() = Some(bar);
         }
         *self.control_turn.borrow_mut() = turn;
-        self.layout_control_bar(&content);
+        self.layout();
         Ok(())
     }
 
-    fn layout_control_bar(&self, content: &NSView) {
-        let size = content.bounds().size;
+    /// Stacks the control bar, the find bar and the page from the top of the window down.
+    fn layout(&self) {
+        let size = self.container.bounds().size;
         let active = self.control_turn.borrow().is_some();
-        let height = protocol::control_bar_height(size.height, active);
+        let mut height = protocol::control_bar_height(size.height, active);
         if let Some(bar) = self.control_bar.borrow().as_ref() {
             bar.setFrame(NSRect::new(
                 NSPoint::new(0.0, size.height - height),
@@ -787,17 +858,33 @@ impl View {
                 let x = (size.width - 84.0).max(0.0);
                 button.setFrameOrigin(NSPoint::new(x, 6.0));
             }
-            bar.setHidden(!active);
             // A hidden Stop button gives the keyboard back to the page.
-            let focused = self.panel.firstResponder().is_some_and(|responder| {
-                responder.downcast_ref::<NSView>().is_some_and(|view| view.isDescendantOf(bar))
-            });
-            if !active && focused {
+            if !active && self.focus_within(bar) {
                 self.panel.makeFirstResponder(Some(&self.webview));
             }
+            bar.setHidden(!active);
         }
-        self.webview
-            .setFrame(NSRect::new(NSPoint::ZERO, NSSize::new(size.width, size.height - height)));
+        if let Some(bar) = self.find_bar.borrow().as_ref() {
+            height += find::FIND_BAR_HEIGHT;
+            bar.setFrame(NSRect::new(
+                NSPoint::new(0.0, size.height - height),
+                NSSize::new(size.width, find::FIND_BAR_HEIGHT),
+            ));
+            bar.setAutoresizingMask(
+                NSAutoresizingMaskOptions::ViewWidthSizable
+                    | NSAutoresizingMaskOptions::ViewMinYMargin,
+            );
+        }
+        self.webview.setFrame(NSRect::new(
+            NSPoint::ZERO,
+            NSSize::new(size.width, (size.height - height).max(0.0)),
+        ));
+    }
+
+    fn focus_within(&self, ancestor: &NSView) -> bool {
+        self.panel.firstResponder().is_some_and(|responder| {
+            responder.downcast_ref::<NSView>().is_some_and(|view| view.isDescendantOf(ancestor))
+        })
     }
 
     fn control_stop(&self) {
@@ -812,6 +899,8 @@ impl View {
         }
         // WebKit requires every policy handler to be called.
         self.cancel_held_gates();
+        self.dismiss_dialogs();
+        self.end_find();
         downloads::cancel_view(&self.id);
         if self.popup {
             protocol::emit(
@@ -1430,6 +1519,8 @@ impl View {
             return;
         }
         self.close_popups();
+        self.dismiss_dialogs();
+        self.end_find();
         downloads::cancel_view(&self.id);
         self.history.borrow_mut().invalidate();
         self.navigations.borrow_mut().clear();
@@ -1576,7 +1667,11 @@ fn register_view(
     webview.setAutoresizingMask(
         NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable,
     );
-    panel.setContentView(Some(&webview));
+    // The page sits in a container so bars can take the top of the window.
+    let container = NSView::initWithFrame(NSView::alloc(mtm), webview.frame());
+    panel.setContentView(Some(&container));
+    container.addSubview(&webview);
+    webview.setFrame(container.bounds());
     let delegate = NavigationDelegate::new(id, mtm);
     let view = Rc::new(View {
         id: id.to_string(),
@@ -1584,6 +1679,8 @@ fn register_view(
         popup: id != root_id,
         panel,
         webview,
+        container,
+        find_bar: RefCell::new(None),
         delegate,
         parent_window: Cell::new(None),
         placement: Cell::new(Placement::default()),
@@ -1609,6 +1706,7 @@ fn register_view(
         frames: RefCell::new(FrameTracker::default()),
         control_turn: RefCell::new(None),
         control_bar: RefCell::new(None),
+        dialogs: RefCell::new(Vec::new()),
     });
     let _ = view.panel.ivars().view_id.set(id.to_string());
     VIEWS.with(|views| views.borrow_mut().insert(id.to_string(), view.clone()));
@@ -1682,11 +1780,6 @@ fn open_popup(
     };
     let url = if protocol::allowed_url(url, false) { url } else { "about:blank" };
     let view = register_view(&id, &root.id, panel, webview, url, mtm);
-    // The page sits in a container so the control bar can take the top of the window.
-    let container = NSView::initWithFrame(NSView::alloc(mtm), view.webview.frame());
-    view.panel.setContentView(Some(&container));
-    container.addSubview(&view.webview);
-    view.webview.setFrame(container.bounds());
     // WebKit loads the popup's first document right away; it is gated like its root.
     view.navigation_gate.set(root.navigation_gate.get());
     view.panel.setDelegate(Some(ProtocolObject::from_ref(&*view.delegate)));
