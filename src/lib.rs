@@ -27,4 +27,5 @@
 pub mod cookies;
 pub mod downloads;
 pub mod history;
+pub mod protocol;
 pub mod transport;

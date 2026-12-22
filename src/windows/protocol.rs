@@ -1,22 +1,9 @@
-use serde::Deserialize;
+//! What only WebView2 needs: its DevTools protocol passthrough and its error codes.
 use serde_json::Value;
-pub use skiff::cookies::ImportCookie;
-#[cfg(any(test, all(target_os = "windows", target_arch = "x86_64")))]
-pub use skiff::cookies::SameSite;
-use skiff::transport::Rejected;
-pub use skiff::transport::{
-    emit, MAX_ANNOTATION_PIXELS, MAX_ANNOTATION_PNG_BYTES, MAX_FAVICON_BYTES,
-};
-use std::io;
-
+pub use skiff::protocol::*;
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
 pub use skiff::transport::output_failed;
-#[cfg(test)]
-use skiff::transport::MAX_TRANSPORT_BYTES;
-
-pub fn read_command(input: &mut impl io::BufRead) -> io::Result<Option<Result<Command, Rejected>>> {
-    skiff::transport::read_command(input)
-}
+pub use skiff::transport::{MAX_ANNOTATION_PNG_BYTES, MAX_FAVICON_BYTES};
 
 /// `E_INVALIDARG`: the helper or WebView2 refused the argument and changed nothing.
 pub fn rejected_argument(code: i32) -> bool {
@@ -28,64 +15,6 @@ pub fn rejected_argument(code: i32) -> bool {
 /// processes itself, and an unresponsive page (2) can still recover.
 pub fn page_process_failed(kind: i32) -> bool {
     matches!(kind, 0 | 1)
-}
-
-#[cfg(test)]
-mod failure_tests {
-    use super::*;
-
-    #[test]
-    fn only_lost_pages_and_native_failures_count_as_crashes() {
-        assert!(rejected_argument(-2147024809));
-        assert!(!rejected_argument(-2147467259)); // E_FAIL
-        for kind in 0..9 {
-            assert_eq!(page_process_failed(kind), kind < 2, "{kind}");
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Deserialize)]
-pub struct Point {
-    pub x: i32,
-    pub y: i32,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Bounds {
-    pub x: i32,
-    pub y: i32,
-    pub width: i32,
-    pub height: i32,
-    pub content_origin: Point,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct Command {
-    pub id: u64,
-    pub op: String,
-    pub view_id: Option<String>,
-    pub parent: Option<String>,
-    pub url: Option<String>,
-    pub bounds: Option<Bounds>,
-    pub action: Option<String>,
-    pub download_id: Option<String>,
-    pub destination: Option<String>,
-    pub cookies: Option<Vec<ImportCookie>>,
-    pub page_zoom_percent: Option<f64>,
-    pub method: Option<String>,
-    pub params: Option<serde_json::Map<String, Value>>,
-    pub turn_id: Option<String>,
-    pub session_id: Option<String>,
-    pub enabled: Option<bool>,
-    pub click_once_enabled: Option<bool>,
-    /// `open`/`navigation-gate`: hold agent-driven cross-host navigations for site approval.
-    pub navigation_gate: Option<bool>,
-    /// `navigate`: resume a navigation the gate held after the user approved it.
-    pub approved: Option<bool>,
-    /// `open`/`tab-shortcuts`: forward Ctrl+1–9 and Ctrl holds to the owning panel.
-    pub tab_shortcuts: Option<bool>,
 }
 
 pub const CDP_EVENTS: &[&str] = &[
@@ -220,253 +149,12 @@ pub fn cdp_response(id: u64, json: &str) -> std::result::Result<Value, serde_jso
     Ok(serde_json::json!({ "id": id, "ok": true, "result": result }))
 }
 
-pub fn allowed_page_zoom(percent: f64) -> bool {
-    percent.is_finite() && (50.0..=200.0).contains(&percent) && (percent - 50.0) % 25.0 == 0.0
-}
-
-pub fn allowed_control_turn(turn: Option<&str>) -> bool {
-    turn.is_none_or(|id| !id.is_empty() && id.len() <= 512 && !id.chars().any(char::is_control))
-}
-
 pub fn control_content_top(height: i32, dpi: i32, active: bool) -> i32 {
     if active {
         (40 * dpi.max(96) / 96).min(height.max(0))
     } else {
         0
     }
-}
-
-/// While a control turn drives the view, a new document on another host must wait for site
-/// approval. Same-host loads stay on an already-shown site; back/forward and reload are not
-/// new pages unless they redirect. Non-HTTP(S) targets are never asked about.
-pub fn gate_navigation(current: &str, target: &str, new_document: bool) -> bool {
-    if !new_document || !allowed_url(target, false) {
-        return false;
-    }
-    let host = |value: &str| {
-        url::Url::parse(value)
-            .ok()
-            .filter(|url| matches!(url.scheme(), "http" | "https"))
-            .and_then(|url| url.host_str().map(str::to_ascii_lowercase))
-    };
-    host(current).is_none() || host(current) != host(target)
-}
-
-/// Exact origins approved for one view's active control lease, never shared across views.
-#[derive(Default)]
-pub struct NavigationApprovals(std::collections::HashSet<String>);
-
-impl NavigationApprovals {
-    fn origin(value: &str) -> Option<String> {
-        url::Url::parse(value)
-            .ok()
-            .filter(|url| matches!(url.scheme(), "http" | "https"))
-            .map(|url| url.origin().ascii_serialization())
-    }
-
-    pub fn allow(&mut self, value: &str) -> Result<(), &'static str> {
-        let origin = Self::origin(value).ok_or("Invalid navigation approval origin.")?;
-        if self.0.len() >= 256 && !self.0.contains(&origin) {
-            return Err("Navigation approval origin limit exceeded.");
-        }
-        self.0.insert(origin);
-        Ok(())
-    }
-
-    pub fn contains(&self, value: &str) -> bool {
-        Self::origin(value).is_some_and(|origin| self.0.contains(&origin))
-    }
-
-    pub fn clear(&mut self) {
-        self.0.clear();
-    }
-}
-
-#[cfg(test)]
-mod navigation_gate_tests {
-    use super::*;
-
-    #[test]
-    fn gates_new_documents_on_another_host_only() {
-        assert!(gate_navigation("about:blank", "https://example.com/", true));
-        assert!(gate_navigation("", "https://example.com/", true));
-        assert!(gate_navigation("https://google.com/", "https://mail.google.com/", true));
-        assert!(gate_navigation("https://a.test/", "http://b.test/form", true));
-        assert!(!gate_navigation("https://a.test/x", "https://A.test:8443/y", true));
-        assert!(!gate_navigation("https://a.test/", "https://b.test/", false));
-        assert!(!gate_navigation("https://a.test/", "about:blank", true));
-        assert!(!gate_navigation("https://a.test/", "data:text/html,x", true));
-        assert!(!gate_navigation("https://a.test/", "file:///C:/x.html", true));
-    }
-
-    #[test]
-    fn approved_origins_preserve_return_posts_without_authorizing_other_origins() {
-        let mut approvals = NavigationApprovals::default();
-        approvals.allow("https://portal.test/start?query=value").unwrap();
-        assert!(approvals.contains("https://PORTAL.test:443/return"));
-        for target in [
-            "http://portal.test/return",
-            "https://portal.test:8443/return",
-            "https://child.portal.test/return",
-            "https://portal.test.other.test/return",
-            "https://other.test/",
-            "about:blank",
-            "file:///synthetic",
-        ] {
-            assert!(!approvals.contains(target));
-        }
-        assert!(!NavigationApprovals::default().contains("https://portal.test/return"));
-        approvals.clear();
-        assert!(!approvals.contains("https://portal.test/return"));
-    }
-
-    #[test]
-    fn origin_approvals_are_bounded_and_reject_non_web_urls() {
-        let mut approvals = NavigationApprovals::default();
-        for value in ["invalid", "about:blank", "file:///synthetic", "data:text/html,test"] {
-            assert!(approvals.allow(value).is_err());
-        }
-        for index in 0..256 {
-            approvals.allow(&format!("https://site{index}.test/")).unwrap();
-        }
-        assert!(approvals.allow("https://extra.test/").is_err());
-        assert!(approvals.allow("https://site0.test/new").is_ok());
-        approvals.clear();
-        assert!(approvals.allow("https://extra.test/").is_ok());
-    }
-
-    #[test]
-    fn gate_commands_parse() {
-        let open: Command = serde_json::from_str(
-            r#"{"id":1,"op":"open","viewId":"7:tab:1","url":"https://a.test/","parent":"1","navigationGate":true}"#,
-        )
-        .unwrap();
-        assert_eq!(open.navigation_gate, Some(true));
-        let toggle: Command = serde_json::from_str(
-            r#"{"id":2,"op":"navigation-gate","viewId":"7:tab:1","navigationGate":false}"#,
-        )
-        .unwrap();
-        assert_eq!(toggle.navigation_gate, Some(false));
-        let resume: Command = serde_json::from_str(
-            r#"{"id":3,"op":"navigate","viewId":"7:tab:1","url":"https://b.test/","approved":true}"#,
-        )
-        .unwrap();
-        assert_eq!(resume.approved, Some(true));
-    }
-}
-
-#[cfg(test)]
-mod control_chrome_tests {
-    use super::*;
-
-    #[test]
-    fn trusted_activity_is_explicit_bounded_and_clearable_without_script_or_cdp() {
-        let active: Command = serde_json::from_str(
-            r#"{"id":1,"op":"control-activity","viewId":"7:tab:1:popup:1","turnId":"turn"}"#,
-        )
-        .unwrap();
-        assert_eq!(active.turn_id.as_deref(), Some("turn"));
-        assert!(allowed_control_turn(active.turn_id.as_deref()));
-        let clear: Command = serde_json::from_str(
-            r#"{"id":2,"op":"control-activity","viewId":"7:tab:1:popup:1","turnId":null}"#,
-        )
-        .unwrap();
-        assert!(allowed_control_turn(clear.turn_id.as_deref()));
-        for invalid in ["".to_string(), "x".repeat(513), "line\nbreak".to_string()] {
-            assert!(!allowed_control_turn(Some(&invalid)));
-        }
-    }
-
-    #[test]
-    fn popup_content_reserves_trusted_chrome_at_each_dpi_and_restores_the_full_viewport() {
-        assert_eq!(control_content_top(560, 96, true), 40);
-        assert_eq!(control_content_top(560, 192, true), 80);
-        assert_eq!(control_content_top(20, 192, true), 20);
-        assert_eq!(control_content_top(0, 192, true), 0);
-        assert_eq!(control_content_top(560, 192, false), 0);
-    }
-}
-
-pub fn close_shortcut(key: u32, key_down: bool, control: bool, alt: bool) -> bool {
-    key == u32::from(b'W') && key_down && control && !alt
-}
-
-pub fn open_menu_shortcut(key: u32, key_down: bool, control: bool, alt: bool, shift: bool) -> bool {
-    key == u32::from(b'T') && key_down && control && !alt && !shift
-}
-
-pub fn reopen_closed_shortcut(
-    key: u32,
-    key_down: bool,
-    control: bool,
-    alt: bool,
-    shift: bool,
-) -> bool {
-    key == u32::from(b'T') && key_down && control && !alt && shift
-}
-
-pub fn focus_address_shortcut(
-    key: u32,
-    key_down: bool,
-    control: bool,
-    alt: bool,
-    shift: bool,
-) -> bool {
-    key == u32::from(b'L') && key_down && control && !alt && !shift
-}
-
-const VK_CONTROL: u32 = 0x11;
-
-/// Ctrl+1–9 on the top row; Alt (including AltGr) and Shift leave the key with the page.
-pub fn tab_shortcut_digit(key: u32, control: bool, alt: bool, shift: bool) -> Option<u32> {
-    (control && !alt && !shift && (u32::from(b'1')..=u32::from(b'9')).contains(&key))
-        .then(|| key - u32::from(b'0'))
-}
-
-/// The next Ctrl-hold report: Ctrl changing state, or another chord cancelling a reported hold.
-pub fn tab_modifier_report(key: u32, key_down: bool, held: bool) -> Option<bool> {
-    if key == VK_CONTROL {
-        return (key_down != held).then_some(key_down);
-    }
-    (key_down && held).then_some(false)
-}
-
-pub fn allowed_url(value: &str, allow_blank: bool) -> bool {
-    if allow_blank && (value.is_empty() || value == "about:blank") {
-        return true;
-    }
-    if value.len() > 8192 || value.chars().any(char::is_control) {
-        return false;
-    }
-    url::Url::parse(value)
-        .is_ok_and(|url| matches!(url.scheme(), "http" | "https") && url.host_str().is_some())
-}
-
-pub fn allowed_view_id(value: &str) -> bool {
-    !value.is_empty()
-        && value.encode_utf16().count() <= 1024
-        && !value.chars().any(char::is_control)
-}
-
-pub fn history_message(
-    view_id: &str,
-    source_view_id: &str,
-    url: &str,
-    title: &str,
-    visit: bool,
-) -> Option<Value> {
-    allowed_url(url, false).then(|| {
-        serde_json::json!({
-            "event": if visit { "visited" } else { "title-updated" },
-            "viewId": view_id, "sourceViewId": source_view_id, "url": url, "title": title.chars().take(4096).collect::<String>()
-        })
-    })
-}
-
-pub fn annotation_preview_size_allowed(width: i64, height: i64) -> bool {
-    width > 0
-        && height > 0
-        && width.checked_mul(height).is_some_and(|pixels| pixels <= MAX_ANNOTATION_PIXELS as i64)
 }
 
 /// The engine's PNG rendering of the site icon as a bounded data URL. Anything
@@ -501,18 +189,43 @@ fn png_data_url(png: &[u8], limit: usize) -> Option<String> {
     Some(url)
 }
 
-pub fn success(id: u64) {
-    emit(serde_json::json!({ "id": id, "ok": true }));
-}
-pub fn failure(id: u64, reason: &str, message: impl std::fmt::Display) {
-    emit(
-        serde_json::json!({ "id": id, "ok": false, "reason": reason, "message": message.to_string() }),
-    );
+/// Documents a view may show: pages, and the blank one a new window starts with, which
+/// WebView2 reports without an address.
+pub fn allowed_document(url: &str) -> bool {
+    url.is_empty() || allowed_url(url, true)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use skiff::transport::MAX_TRANSPORT_BYTES;
+    use std::io;
+
+    #[test]
+    fn only_lost_pages_and_native_failures_count_as_crashes() {
+        assert!(rejected_argument(-2147024809));
+        assert!(!rejected_argument(-2147467259)); // E_FAIL
+        for kind in 0..9 {
+            assert_eq!(page_process_failed(kind), kind < 2, "{kind}");
+        }
+    }
+
+    #[test]
+    fn popup_content_reserves_trusted_chrome_at_each_dpi_and_restores_the_full_viewport() {
+        assert_eq!(control_content_top(560, 96, true), 40);
+        assert_eq!(control_content_top(560, 192, true), 80);
+        assert_eq!(control_content_top(20, 192, true), 20);
+        assert_eq!(control_content_top(0, 192, true), 0);
+        assert_eq!(control_content_top(560, 192, false), 0);
+    }
+
+    #[test]
+    fn new_windows_may_start_blank() {
+        for url in ["", "about:blank", "https://example.test/"] {
+            assert!(allowed_document(url), "{url}");
+        }
+        assert!(!allowed_document("file:///tmp/page.html"));
+    }
 
     #[test]
     fn favicons_are_bounded_png_data_urls() {
@@ -548,16 +261,6 @@ mod tests {
         assert!(annotation_data_url(&png).is_none());
         assert!(annotation_data_url(b"not PNG").is_none());
         assert!(annotation_data_url(&[]).is_none());
-    }
-
-    #[test]
-    fn annotation_preview_dimensions_are_positive_and_allocation_bounded() {
-        assert!(annotation_preview_size_allowed(4096, 4096));
-        for (width, height) in
-            [(0, 600), (-1, 600), (800, 0), (800, -1), (4097, 4096), (i64::MAX, 2)]
-        {
-            assert!(!annotation_preview_size_allowed(width, height));
-        }
     }
 
     fn command_line(expression: &str) -> String {
@@ -835,164 +538,6 @@ mod tests {
             r#"{"id":1,"op":"import-cookies","script":"unsafe"}"#,
         ] {
             assert!(serde_json::from_str::<Command>(invalid).is_err());
-        }
-    }
-
-    #[test]
-    fn close_shortcut_preserves_other_keys_and_modifiers() {
-        assert!(close_shortcut(u32::from(b'W'), true, true, false));
-        assert!(!close_shortcut(u32::from(b'W'), false, true, false));
-        assert!(!close_shortcut(u32::from(b'W'), true, false, false));
-        assert!(!close_shortcut(u32::from(b'W'), true, true, true));
-        assert!(!close_shortcut(u32::from(b'F'), true, true, false));
-    }
-
-    #[test]
-    fn open_menu_shortcut_preserves_other_keys_and_modifiers() {
-        assert!(open_menu_shortcut(u32::from(b'T'), true, true, false, false));
-        for (key, down, control, alt, shift) in [
-            (b'W', true, true, false, false),
-            (b'T', false, true, false, false),
-            (b'T', true, false, false, false),
-            (b'T', true, true, true, false),
-            (b'T', true, true, false, true),
-        ] {
-            assert!(!open_menu_shortcut(u32::from(key), down, control, alt, shift));
-        }
-    }
-
-    #[test]
-    fn reopen_closed_shortcut_requires_shift_and_preserves_other_keys() {
-        assert!(reopen_closed_shortcut(u32::from(b'T'), true, true, false, true));
-        for (key, down, control, alt, shift) in [
-            (b'T', true, true, false, false),
-            (b'W', true, true, false, true),
-            (b'T', false, true, false, true),
-            (b'T', true, false, false, true),
-            (b'T', true, true, true, true),
-        ] {
-            assert!(!reopen_closed_shortcut(u32::from(key), down, control, alt, shift));
-        }
-    }
-
-    #[test]
-    fn tab_shortcut_digit_takes_plain_ctrl_digits_only() {
-        for digit in 1..=9u32 {
-            assert_eq!(
-                tab_shortcut_digit(u32::from(b'0') + digit, true, false, false),
-                Some(digit)
-            );
-        }
-        for (key, control, alt, shift) in [
-            (b'0', true, false, false),
-            (b'1', false, false, false),
-            (b'1', true, true, false),
-            (b'1', true, false, true),
-            (b'T', true, false, false),
-        ] {
-            assert_eq!(tab_shortcut_digit(u32::from(key), control, alt, shift), None);
-        }
-        // Numpad 1 (VK_NUMPAD1) stays with the page.
-        assert_eq!(tab_shortcut_digit(0x61, true, false, false), None);
-    }
-
-    #[test]
-    fn tab_modifier_report_tracks_ctrl_and_cancels_on_other_chords() {
-        assert_eq!(tab_modifier_report(VK_CONTROL, true, false), Some(true));
-        assert_eq!(tab_modifier_report(VK_CONTROL, true, true), None);
-        assert_eq!(tab_modifier_report(VK_CONTROL, false, true), Some(false));
-        assert_eq!(tab_modifier_report(VK_CONTROL, false, false), None);
-        assert_eq!(tab_modifier_report(u32::from(b'C'), true, true), Some(false));
-        assert_eq!(tab_modifier_report(u32::from(b'C'), true, false), None);
-        assert_eq!(tab_modifier_report(u32::from(b'C'), false, true), None);
-    }
-
-    #[test]
-    fn address_shortcut_preserves_other_keys_and_modifiers() {
-        assert!(focus_address_shortcut(u32::from(b'L'), true, true, false, false));
-        for (key, down, control, alt, shift) in [
-            (b'T', true, true, false, false),
-            (b'L', false, true, false, false),
-            (b'L', true, false, false, false),
-            (b'L', true, true, true, false),
-            (b'L', true, true, false, true),
-        ] {
-            assert!(!focus_address_shortcut(u32::from(key), down, control, alt, shift));
-        }
-    }
-
-    #[test]
-    fn navigation_policy_is_http_only() {
-        for url in ["https://example.test/", "http://127.0.0.1:1234/"] {
-            assert!(allowed_url(url, false));
-        }
-        for url in [
-            "about:blank",
-            "file:///tmp/page.html",
-            "javascript:alert(1)",
-            "data:text/html,x",
-            "example.test",
-            "https://exa\nmple.test",
-        ] {
-            assert!(!allowed_url(url, false));
-        }
-        assert!(allowed_url("about:blank", true));
-        assert!(allowed_url("", true));
-        assert!(!allowed_url(&format!("https://example.test/{}", "x".repeat(9000)), false));
-    }
-
-    #[test]
-    fn rejects_unknown_command_fields_and_malformed_geometry() {
-        assert!(
-            serde_json::from_str::<Command>(r#"{"id":1,"op":"open","script":"unsafe"}"#).is_err()
-        );
-        assert!(serde_json::from_str::<Command>(
-            r#"{"id":1,"op":"bounds","bounds":{"x":0,"y":0,"width":1e30,"height":1}}"#
-        )
-        .is_err());
-        assert!(serde_json::from_str::<Command>(
-            r#"{"id":1,"op":"bounds","bounds":{"x":0,"y":0,"width":300,"height":200}}"#
-        )
-        .is_err());
-    }
-
-    #[test]
-    fn bounds_require_a_physical_screen_content_origin() {
-        let command: Command = serde_json::from_str(
-            r#"{"id":1,"op":"bounds","bounds":{"x":10,"y":111,"width":300,"height":200,"contentOrigin":{"x":-1200,"y":49}}}"#,
-        )
-        .unwrap();
-        let bounds = command.bounds.unwrap();
-        assert_eq!((bounds.x, bounds.y), (10, 111));
-        assert_eq!((bounds.content_origin.x, bounds.content_origin.y), (-1200, 49));
-    }
-
-    #[test]
-    fn private_view_ids_allow_the_owner_prefix_and_public_unicode_ids() {
-        assert!(allowed_view_id(&format!("123:{}", "\u{754c}".repeat(512))));
-        assert!(!allowed_view_id("bad\nid"));
-        assert!(!allowed_view_id(""));
-        assert!(!allowed_view_id(&"x".repeat(1025)));
-    }
-
-    #[test]
-    fn history_uses_the_final_document_and_routes_popups_through_their_owner() {
-        let url = "http://127.0.0.1:4000/Final?Case=Keep#fragment";
-        let message =
-            history_message("7:tab:1", "7:tab:1:popup:1", url, "Popup title", true).unwrap();
-        assert_eq!(
-            message,
-            serde_json::json!({
-                "event": "visited", "viewId": "7:tab:1", "sourceViewId": "7:tab:1:popup:1", "url": url, "title": "Popup title"
-            })
-        );
-        let message = history_message("7:tab:1", "7:tab:1", url, "Changed title", false).unwrap();
-        assert_eq!(message["event"], "title-updated");
-        assert_eq!(message["title"], "Changed title");
-        assert_eq!(message["sourceViewId"], "7:tab:1");
-        for url in ["about:blank", "", "file:///tmp/preview.html", "edge-error://error"] {
-            assert!(history_message("7:tab:1", "7:tab:1", url, "Ignored", true).is_none());
-            assert!(history_message("7:tab:1", "7:tab:1", url, "Ignored", false).is_none());
         }
     }
 }

@@ -56,3 +56,46 @@ fn a_bad_command_fails_alone_and_leaves_every_view_working() {
     assert!(!helper.seen(|event| event["state"]["errorCode"] == "runtime-crashed"));
     helper.quit();
 }
+
+#[test]
+#[ignore = "needs a desktop session"]
+fn another_site_waits_for_approval_while_the_gate_is_on() {
+    let mut helper = Helper::start(PAGES);
+    helper.open("tab", "/");
+    helper.ok(json!({ "op": "navigation-gate", "viewId": "tab", "navigationGate": true }));
+    let other = helper.address.replace("127.0.0.1", "localhost");
+    let go = |path: &str| format!("setTimeout(() => {{ location.href = '{other}{path}' }}, 0); 0");
+    let asked = |event: &serde_json::Value| event["event"] == "navigation-gate";
+
+    helper.evaluate("tab", &go("/second"));
+    let gate = helper.wait("the first question", asked)["gateId"].clone();
+    helper.ok(
+        json!({ "op": "navigation-decision", "viewId": "tab", "gateId": gate, "allow": false }),
+    );
+    assert_eq!(helper.evaluate("tab", "document.title"), "First");
+
+    helper.evaluate("tab", &go("/second"));
+    let gate = helper.wait("the second question", asked)["gateId"].clone();
+    helper
+        .ok(json!({ "op": "navigation-decision", "viewId": "tab", "gateId": gate, "allow": true }));
+    helper.until("tab", "document.title === 'Second' && location.hostname === 'localhost'");
+    // An approved site is not asked about again.
+    helper.evaluate("tab", &go("/"));
+    helper.until("tab", "document.title === 'First'");
+    assert!(!helper.seen(asked));
+    helper.quit();
+}
+
+#[test]
+#[ignore = "needs a desktop session"]
+fn a_view_can_start_blank_and_go_on_to_a_page() {
+    let mut helper = Helper::start(PAGES);
+    helper.open_url("tab", "about:blank");
+    helper.state("tab", "the blank page", |state| {
+        state["loading"] == false && state["url"] == "about:blank"
+    });
+    let url = format!("{}/", helper.address);
+    helper.ok(json!({ "op": "navigate", "viewId": "tab", "url": url }));
+    helper.loaded("tab", "/");
+    helper.quit();
+}

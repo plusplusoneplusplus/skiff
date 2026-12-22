@@ -28,8 +28,11 @@ Launch `skiff <absolute-profile-directory>` with piped stdin and stdout. The
 profile must have one owner; `.skiff-profile-lock` is held until the process
 exits.
 
-The helper exchanges newline-delimited JSON. It first emits an availability
-event. Commands carry a numeric `id` and an `op`, and replies echo the `id`.
+The helper exchanges newline-delimited JSON. It first emits a `ready` event
+with the `protocol` version and the `engine` in use. The commands, their rules
+and their replies are the same on every engine and live in
+[`src/protocol.rs`](src/protocol.rs); the version changes only when an
+existing caller would break. Commands carry a numeric `id` and an `op`, and replies echo the `id`.
 Unsolicited events identify their view with `viewId`. Send
 `{"id":1,"op":"quit"}` to shut down. Normal frames are capped at 1 MiB; only
 correlated annotation capture replies may use the 28 MB limit. Diagnostics go
@@ -37,7 +40,8 @@ to stderr.
 
 A command that is malformed, unknown or refused fails alone with reason
 `invalid`; a line without a usable id is reported as a `command-rejected`
-event. A failure with id 0 means the helper itself cannot continue.
+event. An event too large to send is left out. A
+failure with id 0 means the helper itself cannot continue.
 
 Application authorization and download destination selection belong to the
 caller; the helper enforces its own native navigation and path checks.

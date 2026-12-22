@@ -105,7 +105,7 @@ pub fn run() -> HostResult<()> {
         DispatchQueue::main().exec_async(|| exit_after_cookie_flush(None));
     });
     let _observers = observe_window_environment();
-    protocol::emit(json!({ "event": "ready" }));
+    protocol::emit(protocol::ready("wkwebview"));
     app.run();
     Ok(())
 }
@@ -1207,7 +1207,9 @@ impl View {
         let Some(gate) = gate else { return };
         if allow {
             // The same origin is not asked about again during this control turn.
-            self.gate_approvals.borrow_mut().allow(&gate.url);
+            if let Err(error) = self.gate_approvals.borrow_mut().allow(&gate.url) {
+                eprintln!("{error}");
+            }
             *self.policy_url.borrow_mut() = gate.url.clone();
             // Main sees the approved load as loading before the reply, so control readiness
             // never settles in the gap before WebKit starts it. A redirect is already loading.
@@ -1256,23 +1258,22 @@ impl View {
         }
         let flags = event.modifierFlags();
         let keys = protocol::Modifiers {
-            command: flags.contains(NSEventModifierFlags::Command),
-            option: flags.contains(NSEventModifierFlags::Option),
-            control: flags.contains(NSEventModifierFlags::Control),
+            primary: flags.contains(NSEventModifierFlags::Command),
             shift: flags.contains(NSEventModifierFlags::Shift),
+            other: flags.intersects(NSEventModifierFlags::Option | NSEventModifierFlags::Control),
         };
         let shortcut = if kind == NSEventType::KeyDown {
             let chars =
                 event.charactersIgnoringModifiers().map(|c| c.to_string()).unwrap_or_default();
-            protocol::shortcut(event.keyCode(), &chars, keys, self.tab_shortcuts.get())
+            let key = protocol::shortcut_key(event.keyCode(), &chars);
+            protocol::shortcut(key, keys, self.tab_shortcuts.get())
         } else {
             None
         };
         if self.tab_shortcuts.get() && !matches!(shortcut, Some(protocol::Shortcut::Tab(_))) {
             let modifier_change = kind == NSEventType::FlagsChanged;
             if let Some(held) = protocol::tab_modifier_report(
-                modifier_change,
-                keys.command,
+                modifier_change.then_some(keys.primary),
                 self.tab_modifier_held.get(),
             ) {
                 self.tab_modifier_held.set(held);
@@ -1283,11 +1284,7 @@ impl View {
             return false;
         };
         if !event.isARepeat() {
-            let mut message = json!({ "event": shortcut.event(), "viewId": self.id });
-            if let protocol::Shortcut::Tab(digit) = shortcut {
-                message["digit"] = json!(digit);
-            }
-            protocol::emit(message);
+            protocol::emit(shortcut.message(&self.id));
         }
         true
     }
@@ -1569,20 +1566,12 @@ fn observe_window_environment() -> Vec<Retained<ProtocolObject<dyn NSObjectProto
     }
 }
 
-fn parent_window(command: &Command) -> Result<Option<isize>, &'static str> {
-    match command.parent_window {
-        None => Ok(None),
-        Some(window) if window > 0 => {
-            isize::try_from(window).map(Some).map_err(|_| "Invalid parent window.")
-        }
-        Some(_) => Err("Invalid parent window."),
-    }
-}
-
 fn checked_bounds(command: &Command) -> Result<Option<protocol::Bounds>, &'static str> {
     match command.bounds {
-        Some(bounds) if !overlay::valid_bounds(&bounds) => Err("Invalid browser view bounds."),
-        bounds => Ok(bounds),
+        // Main hides a view by giving it no room, too.
+        Some(bounds) if bounds.width <= 0.0 || bounds.height <= 0.0 => Ok(None),
+        Some(bounds) if !bounds.valid() => Err("Invalid browser view bounds."),
+        bounds => Ok(bounds.map(|bounds| bounds.on_screen())),
     }
 }
 
@@ -1595,7 +1584,7 @@ fn open(command: &Command, mtm: MainThreadMarker) -> Result<(), &'static str> {
     if VIEWS.with(|views| views.borrow().contains_key(id)) {
         return Err("Browser view already exists.");
     }
-    let parent = parent_window(command)?;
+    let parent = protocol::parent_window(command)?;
     let bounds = checked_bounds(command)?;
     let store = data_store(mtm)?;
     let zoom = match command.page_zoom_percent {
@@ -1813,8 +1802,8 @@ fn view_command(
         }
         "parent" => {
             let visible = command.visible.ok_or("Parent visibility is required.")?;
-            if command.parent_window.is_some() {
-                view.parent_window.set(parent_window(command)?);
+            if let Some(parent) = protocol::parent_window(command)? {
+                view.parent_window.set(Some(parent));
             }
             view.placement.set(Placement { parent_shown: visible, ..view.placement.get() });
         }
@@ -1874,6 +1863,9 @@ fn view_command(
                 .as_deref()
                 .filter(|url| protocol::allowed_url(url, false))
                 .ok_or("An HTTP(S) URL is required.")?;
+            if command.approved == Some(true) && view.navigation_gate.get() {
+                view.gate_approvals.borrow_mut().allow(url)?;
+            }
             view.navigate(|| view.load(url));
             return Ok(None);
         }

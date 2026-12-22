@@ -1,7 +1,7 @@
 use crate::windows::{
     cleanup::complete_cleanup,
     history::HistoryNavigation,
-    protocol::{self, allowed_url, allowed_view_id, Bounds, Command},
+    protocol::{self, allowed_document, allowed_url, allowed_view_id, Command, ViewBounds},
 };
 use serde_json::json;
 use std::{
@@ -30,7 +30,7 @@ use windows::{
         UI::{
             HiDpi::*,
             Input::KeyboardAndMouse::{
-                GetFocus, GetKeyState, SetFocus, VK_CONTROL, VK_MENU, VK_SHIFT, VK_TAB,
+                GetFocus, GetKeyState, SetFocus, VIRTUAL_KEY, VK_CONTROL, VK_MENU, VK_SHIFT, VK_TAB,
             },
             WindowsAndMessaging::*,
         },
@@ -44,9 +44,8 @@ type State = Rc<RefCell<Host>>;
 mod native_downloads;
 thread_local! { static WINDOWS: RefCell<HashMap<usize, Weak<View>>> = RefCell::new(HashMap::new()); }
 
-fn wire_title(title: &str) -> String {
-    title.chars().take(4096).collect()
-}
+/// Unanswered navigations one view may hold; the oldest gives way.
+const MAX_HELD_GATES: usize = 16;
 
 struct Host {
     environment: Option<ICoreWebView2Environment>,
@@ -80,7 +79,7 @@ struct View {
     download_starting_token: Cell<Option<i64>>,
     requested: RefCell<String>,
     error: RefCell<Option<(String, String)>>,
-    bounds: Cell<Option<Bounds>>,
+    bounds: Cell<Option<ViewBounds>>,
     popup: bool,
     announced: Cell<bool>,
     host: Weak<RefCell<Host>>,
@@ -99,6 +98,8 @@ struct View {
     /// A forwarded Ctrl hold that has not been reported released yet.
     tab_modifier_held: Cell<bool>,
     gate_approvals: RefCell<protocol::NavigationApprovals>,
+    /// Addresses the gate cancelled, by gate id, waiting for `navigation-decision`.
+    held_gates: RefCell<Vec<(u64, String)>>,
     /// Current document's PNG icon data URL; cleared when a new document starts.
     favicon: RefCell<Option<String>>,
     /// Superseded documents and icon requests cannot publish a late icon.
@@ -130,9 +131,9 @@ impl View {
                     .and_then(|_| read_png_stream(&captured, protocol::MAX_ANNOTATION_PNG_BYTES));
                 match png {
                     Ok(png) => match protocol::annotation_data_url(&png) {
-                        Some(data_url) => {
-                            protocol::emit(json!({ "id": id, "ok": true, "result": data_url }))
-                        }
+                        Some(data_url) => protocol::emit_capture(
+                            json!({ "id": id, "ok": true, "result": data_url }),
+                        ),
                         None => protocol::failure(
                             id,
                             "invalid",
@@ -419,7 +420,7 @@ impl View {
             self.webview.CanGoForward(&mut forward)?;
         }
         let url = CoTaskMemPWSTR::from(url).to_string();
-        let title = wire_title(&CoTaskMemPWSTR::from(title).to_string());
+        let title = protocol::wire_title(&CoTaskMemPWSTR::from(title).to_string());
         let error = self.error.borrow();
         let mut state = json!({
             "viewId": self.id, "engine": "webview2",
@@ -552,17 +553,20 @@ impl View {
         }
     }
 
-    fn layout(&self, bounds: Option<Bounds>) -> Result<()> {
+    fn layout(&self, bounds: Option<ViewBounds>) -> Result<()> {
         self.bounds.set(bounds);
         unsafe {
             let visible = bounds.is_some();
             if let Some(bounds) = bounds {
                 let scale = GetDpiForWindow(self.parent) as f64 / 96.0;
-                let scaled = |value: i32| (value as f64 * scale.max(1.0)).round() as i32;
+                let scaled = |value: f64| (value * scale.max(1.0)).round() as i32;
                 let width = scaled(bounds.width).max(1);
                 let height = scaled(bounds.height).max(1);
                 // The screen origin is already physical; only viewport bounds need DPI scaling.
-                let origin = browser_content_origin(self.parent, bounds.content_origin)?;
+                let origin = match bounds.content_origin {
+                    Some(origin) => browser_content_origin(self.parent, origin)?,
+                    None => POINT::default(),
+                };
                 position_browser_window(
                     self.window,
                     origin.x + scaled(bounds.x),
@@ -582,6 +586,50 @@ impl View {
             let _ = ShowWindow(self.window, if visible { SW_SHOW } else { SW_HIDE });
         }
         Ok(())
+    }
+
+    /// Remembers a cancelled navigation and asks main about it.
+    fn hold_for_gate(&self, url: &str) {
+        thread_local! { static NEXT: Cell<u64> = const { Cell::new(0) }; }
+        let id = NEXT.with(|next| {
+            next.set(next.get() + 1);
+            next.get()
+        });
+        let mut held = self.held_gates.borrow_mut();
+        if held.len() == MAX_HELD_GATES {
+            held.remove(0);
+        }
+        held.push((id, url.to_string()));
+        protocol::emit(
+            json!({ "event": "navigation-gate", "viewId": self.id, "url": url, "gateId": id }),
+        );
+    }
+
+    /// Loads a held address the user approved. An unknown id was already superseded.
+    fn decide_gate(&self, id: u64, allow: bool) -> Result<()> {
+        let url = {
+            let mut held = self.held_gates.borrow_mut();
+            let index = held.iter().position(|(held, _)| *held == id);
+            index.map(|index| held.remove(index).1)
+        };
+        match url.filter(|_| allow) {
+            Some(url) => self.load_approved(&url),
+            None => Ok(()),
+        }
+    }
+
+    /// The same origin is not asked about again until the gate is switched off.
+    fn load_approved(&self, url: &str) -> Result<()> {
+        if self.navigation_gate.get() && self.gate_approvals.borrow_mut().allow(url).is_err() {
+            return Err(windows::core::Error::from(E_INVALIDARG));
+        }
+        self.load(url)
+    }
+
+    fn load(&self, url: &str) -> Result<()> {
+        *self.requested.borrow_mut() = url.to_string();
+        *self.error.borrow_mut() = None;
+        self.navigate(|| unsafe { self.webview.Navigate(&HSTRING::from(url)) })
     }
 
     fn close_popups(&self) -> Result<()> {
@@ -713,7 +761,7 @@ fn read_png_stream(stream: &IStream, limit: usize) -> Result<Vec<u8>> {
 }
 
 unsafe fn browser_content_origin(parent: HWND, origin: protocol::Point) -> Result<POINT> {
-    let mut point = POINT { x: origin.x, y: origin.y };
+    let mut point = POINT { x: origin.x.round() as i32, y: origin.y.round() as i32 };
     ScreenToClient(parent, &mut point).ok()?;
     Ok(point)
 }
@@ -741,17 +789,6 @@ impl Drop for View {
 mod layout_tests {
     use super::*;
     use windows::Win32::Graphics::Gdi::ClientToScreen;
-
-    #[test]
-    fn navigation_state_titles_are_bounded_without_splitting_unicode() {
-        assert_eq!(wire_title("Fixture"), "Fixture");
-        assert_eq!(wire_title(""), "");
-        let title = "\u{1f980}".repeat(5000);
-        let bounded = wire_title(&title);
-        assert_eq!(bounded.chars().count(), 4096);
-        assert_eq!(bounded.len(), 16384);
-        assert_eq!(bounded, "\u{1f980}".repeat(4096));
-    }
 
     struct TestWindow(HWND);
 
@@ -793,7 +830,7 @@ mod layout_tests {
                 ClientToScreen(parent.0, &mut screen_origin).ok().unwrap();
                 let origin = browser_content_origin(
                     parent.0,
-                    protocol::Point { x: screen_origin.x, y: screen_origin.y },
+                    protocol::Point { x: screen_origin.x.into(), y: screen_origin.y.into() },
                 )
                 .unwrap();
                 assert_eq!((origin.x, origin.y), (left, top));
@@ -952,7 +989,7 @@ pub fn run() -> HostResult<()> {
     if timer == 0 {
         return Err(windows::core::Error::from_thread().into());
     }
-    protocol::emit(json!({ "event": "ready" }));
+    protocol::emit(protocol::ready("webview2"));
     let mut pump_error = None;
     loop {
         if protocol::output_failed() {
@@ -1053,7 +1090,7 @@ fn dispatch(state: &State, command: Command) {
             native_downloads::cancel_all(&downloads);
         }
         if command.op == "open"
-            && (!command.url.as_deref().is_some_and(|url| allowed_url(url, false))
+            && (!command.url.as_deref().is_some_and(|url| allowed_url(url, true))
                 || command.view_id.as_ref().is_none_or(|id| !allowed_view_id(id)))
         {
             protocol::failure(
@@ -1254,6 +1291,15 @@ fn dispatch(state: &State, command: Command) {
                 }
                 _ => Err(windows::core::Error::from(E_INVALIDARG)),
             },
+            "navigation-decision" => match (command.gate_id, command.allow) {
+                (Some(id), Some(allow)) => view.decide_gate(id, allow),
+                _ => Err(windows::core::Error::from(E_INVALIDARG)),
+            },
+            // A child window shows, hides and closes with its parent by itself.
+            "parent" => match command.visible {
+                Some(_) => Ok(()),
+                None => Err(windows::core::Error::from(E_INVALIDARG)),
+            },
             "tab-shortcuts" => match command.tab_shortcuts {
                 Some(enabled) if !view.closed.get() => {
                     view.tab_shortcuts.set(enabled);
@@ -1278,21 +1324,11 @@ fn dispatch(state: &State, command: Command) {
                     Err(windows::core::Error::from(E_INVALIDARG))
                 }
             }
-            "navigate" => {
-                if let Some(url) = command.url.filter(|url| allowed_url(url, false)) {
-                    if command.approved == Some(true) && view.navigation_gate.get() {
-                        if let Err(error) = view.gate_approvals.borrow_mut().allow(&url) {
-                            protocol::failure(command.id, "invalid", error);
-                            return;
-                        }
-                    }
-                    *view.requested.borrow_mut() = url.clone();
-                    *view.error.borrow_mut() = None;
-                    view.navigate(|| view.webview.Navigate(&HSTRING::from(url)))
-                } else {
-                    Err(windows::core::Error::from(E_INVALIDARG))
-                }
-            }
+            "navigate" => match command.url.filter(|url| allowed_url(url, false)) {
+                Some(url) if command.approved == Some(true) => view.load_approved(&url),
+                Some(url) => view.load(&url),
+                None => Err(windows::core::Error::from(E_INVALIDARG)),
+            },
             "nav" => match command.action.as_deref() {
                 Some("back") => {
                     let mut available = BOOL(0);
@@ -1331,9 +1367,12 @@ fn dispatch(state: &State, command: Command) {
                 }
                 _ => Err(windows::core::Error::from(E_INVALIDARG)),
             },
-            "bounds" => {
-                view.layout(command.bounds.filter(|bounds| bounds.width > 0 && bounds.height > 0))
-            }
+            "bounds" => match command.bounds {
+                // Main hides a view by giving it no room, too.
+                Some(bounds) if bounds.width <= 0.0 || bounds.height <= 0.0 => view.layout(None),
+                Some(bounds) if !bounds.valid() => Err(windows::core::Error::from(E_INVALIDARG)),
+                bounds => view.layout(bounds),
+            },
             "focus" => {
                 if view.popup {
                     let _ = ShowWindow(view.window, SW_RESTORE);
@@ -1360,7 +1399,7 @@ fn dispatch(state: &State, command: Command) {
 }
 
 fn import_cookies(view: &View, cookies: &[protocol::ImportCookie]) -> Result<()> {
-    if cookies.is_empty() || cookies.len() > 200 {
+    if cookies.is_empty() || cookies.len() > protocol::MAX_IMPORT_COOKIES {
         return Err(windows::core::Error::from(E_INVALIDARG));
     }
     unsafe {
@@ -1591,6 +1630,7 @@ fn start_controller(state: &State, command: Command, popup: Option<PopupRequest>
                             tab_shortcuts: Cell::new(command.tab_shortcuts == Some(true)),
                             tab_modifier_held: Cell::new(false),
                             gate_approvals: RefCell::new(protocol::NavigationApprovals::default()),
+                            held_gates: RefCell::new(Vec::new()),
                             favicon: RefCell::new(None),
                             favicon_generation: Cell::new(0),
                         });
@@ -1837,11 +1877,11 @@ fn wire_view(view: &Rc<View>, state: &State) -> Result<()> {
                         || (kind != COREWEBVIEW2_NAVIGATION_KIND_BACK_OR_FORWARD
                             && kind != COREWEBVIEW2_NAVIGATION_KIND_RELOAD);
                     if !approved && protocol::gate_navigation(&current, &url, new_document) {
-                        // WebView2 has no navigation deferral: block before any request and let
-                        // the TypeScript host re-issue the URL once the user approves it.
+                        // WebView2 has no navigation deferral: block before any request and
+                        // load the address again once main approves it.
                         args.SetCancel(true)?;
                         view.history.borrow_mut().started(navigation_id);
-                        protocol::emit(json!({ "event": "navigation-gate", "viewId": view.id, "url": url }));
+                        view.hold_for_gate(&url);
                         return Ok(());
                     }
                 }
@@ -1849,7 +1889,7 @@ fn wire_view(view: &Rc<View>, state: &State) -> Result<()> {
                 if view.click_once_enabled {
                     protocol::emit(json!({ "event": "document-starting", "viewId": view.id }));
                 }
-                if !allowed_url(&url, true) {
+                if !allowed_document(&url) {
                     args.SetCancel(true)?;
                     return Ok(());
                 }
@@ -2072,61 +2112,43 @@ fn wire_view(view: &Rc<View>, state: &State) -> Result<()> {
                 let mut key = 0;
                 args.KeyEventKind(&mut kind)?;
                 args.VirtualKey(&mut key)?;
-                if view.tab_shortcuts.get() {
-                    let key_down = kind == COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN;
-                    if let Some(digit) = protocol::tab_shortcut_digit(
-                        key,
-                        GetKeyState(VK_CONTROL.0 as i32) < 0,
-                        GetKeyState(VK_MENU.0 as i32) < 0,
-                        GetKeyState(VK_SHIFT.0 as i32) < 0,
-                    ) {
-                        args.SetHandled(true)?;
-                        let mut status = COREWEBVIEW2_PHYSICAL_KEY_STATUS::default();
-                        args.PhysicalKeyStatus(&mut status)?;
-                        if key_down && !status.WasKeyDown.as_bool() {
-                            protocol::emit(json!({ "event": "tab-shortcut-requested", "viewId": view.id, "digit": digit }));
-                        }
-                        return Ok(());
-                    }
-                    if let Some(held) = protocol::tab_modifier_report(key, key_down, view.tab_modifier_held.get()) {
+                let key_down = kind == COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN;
+                let held = |key: VIRTUAL_KEY| GetKeyState(key.0 as i32) < 0;
+                let keys = protocol::Modifiers {
+                    primary: held(VK_CONTROL),
+                    shift: held(VK_SHIFT),
+                    other: held(VK_MENU),
+                };
+                // Letters and top-row digits are their own virtual key codes.
+                let shortcut = u8::try_from(key).ok().filter(|_| key_down).and_then(|key| {
+                    protocol::shortcut(char::from(key), keys, view.tab_shortcuts.get())
+                });
+                if view.tab_shortcuts.get() && !matches!(shortcut, Some(protocol::Shortcut::Tab(_)))
+                {
+                    let control = key == u32::from(VK_CONTROL.0);
+                    let report = (control || key_down)
+                        .then(|| {
+                            protocol::tab_modifier_report(
+                                control.then_some(key_down),
+                                view.tab_modifier_held.get(),
+                            )
+                        })
+                        .flatten();
+                    if let Some(held) = report {
                         view.tab_modifier_held.set(held);
-                        protocol::emit(json!({ "event": "tab-modifier", "viewId": view.id, "held": held }));
+                        protocol::emit(
+                            json!({ "event": "tab-modifier", "viewId": view.id, "held": held }),
+                        );
                     }
                 }
-                let open_menu = protocol::open_menu_shortcut(
-                    key,
-                    kind == COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
-                    GetKeyState(VK_CONTROL.0 as i32) < 0,
-                    GetKeyState(VK_MENU.0 as i32) < 0,
-                    GetKeyState(VK_SHIFT.0 as i32) < 0,
-                );
-                let focus_address = protocol::focus_address_shortcut(
-                    key,
-                    kind == COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
-                    GetKeyState(VK_CONTROL.0 as i32) < 0,
-                    GetKeyState(VK_MENU.0 as i32) < 0,
-                    GetKeyState(VK_SHIFT.0 as i32) < 0,
-                );
-                let reopen_closed = protocol::reopen_closed_shortcut(
-                    key,
-                    kind == COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
-                    GetKeyState(VK_CONTROL.0 as i32) < 0,
-                    GetKeyState(VK_MENU.0 as i32) < 0,
-                    GetKeyState(VK_SHIFT.0 as i32) < 0,
-                );
-                if !open_menu && !focus_address && !reopen_closed && !protocol::close_shortcut(
-                    key,
-                    kind == COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
-                    GetKeyState(VK_CONTROL.0 as i32) < 0,
-                    GetKeyState(VK_MENU.0 as i32) < 0,
-                ) {
+                let Some(shortcut) = shortcut else {
                     return Ok(());
-                }
+                };
                 args.SetHandled(true)?;
                 let mut status = COREWEBVIEW2_PHYSICAL_KEY_STATUS::default();
                 args.PhysicalKeyStatus(&mut status)?;
                 if !status.WasKeyDown.as_bool() {
-                    protocol::emit(json!({ "event": if focus_address { "focus-address-requested" } else if open_menu { "open-menu-requested" } else if reopen_closed { "reopen-closed-requested" } else { "close-requested" }, "viewId": view.id }));
+                    protocol::emit(shortcut.message(&view.id));
                 }
                 Ok(())
             })),
@@ -2199,7 +2221,7 @@ fn wire_view(view: &Rc<View>, state: &State) -> Result<()> {
                 features.HasPosition(&mut position)?;
                 features.ShouldDisplayToolbar(&mut toolbar)?;
                 let popup = size.as_bool() || position.as_bool() || !toolbar.as_bool();
-                if !allowed_url(&url, popup) {
+                if !(popup && allowed_document(&url) || allowed_url(&url, false)) {
                     return Ok(());
                 }
                 if !popup {
@@ -2214,26 +2236,14 @@ fn wire_view(view: &Rc<View>, state: &State) -> Result<()> {
                 let id = format!("{}:popup:{}", view.root_id, host.next_popup);
                 drop(host);
                 let command = Command {
-                    id: 0,
                     op: "open".into(),
                     view_id: Some(id),
                     parent: Some((view.parent.0 as usize).to_string()),
                     url: Some(url),
-                    bounds: None,
-                    action: None,
-                    download_id: None,
-                    destination: None,
-                    cookies: None,
                     page_zoom_percent: Some(view.page_zoom_percent.get()),
-                    method: None,
-                    params: None,
-                    turn_id: None,
-                    session_id: None,
-                    enabled: None,
                     click_once_enabled: Some(view.click_once_enabled),
                     navigation_gate: Some(view.navigation_gate.get()),
-                    approved: None,
-                    tab_shortcuts: None,
+                    ..Command::default()
                 };
                 start_controller(&callback_state, command, Some((args, deferral, view.clone())));
                 Ok(())
