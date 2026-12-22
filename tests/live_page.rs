@@ -346,3 +346,18 @@ fn a_sites_cookies_can_be_counted_and_shared() {
     assert_eq!(refused["reason"], "invalid");
     helper.quit();
 }
+
+#[test]
+#[ignore = "needs a desktop session"]
+fn a_page_being_driven_cannot_ask_for_the_microphone() {
+    let mut helper = Helper::start(PAGES);
+    helper.open("tab", "/");
+    helper.ok(json!({ "op": "navigation-gate", "viewId": "tab", "navigationGate": true }));
+    helper.evaluate(
+        "tab",
+        "var heard; navigator.mediaDevices.getUserMedia({ audio: true })
+            .then(() => heard = 'granted', error => heard = error.name); 0",
+    );
+    helper.until("tab", "typeof heard === 'string' && heard !== 'granted'");
+    helper.quit();
+}

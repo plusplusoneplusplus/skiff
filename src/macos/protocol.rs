@@ -125,6 +125,13 @@ Object.defineProperties(Geolocation.prototype, {
 });
 })();"#;
 
+/// WebKit ignores `window.print()` in an app. The page's own copy asks the helper's world,
+/// which pages cannot tell from any other listener, and that one asks the helper.
+pub const PRINT_PAGE_SCRIPT: &str =
+    "window.print = function print() { document.dispatchEvent(new CustomEvent('skiff-print')); };";
+pub const PRINT_WORLD_SCRIPT: &str = "document.addEventListener('skiff-print', () => window.webkit.messageHandlers.skiffFrames.postMessage('print'));";
+pub const PRINT_MESSAGE: &str = "print";
+
 pub const RESTRICTED_PORT_ERROR: &str = "Navigation failed: this address uses a restricted port.";
 
 /// An HTTP(S) URL on a bad port; the scheme's default port is always allowed.
@@ -151,6 +158,15 @@ pub fn annotation_data_url(base64: &str) -> Option<String> {
     let decoded = (base64.len() / 4 * 3).checked_sub(padding)?;
     (!base64.is_empty() && base64.len().is_multiple_of(4) && decoded <= MAX_ANNOTATION_PNG_BYTES)
         .then(|| format!("data:image/png;base64,{base64}"))
+}
+
+pub fn capture_question(site: &str, camera: bool, microphone: bool) -> String {
+    let device = match (camera, microphone) {
+        (true, true) => "camera and microphone",
+        (true, false) => "camera",
+        _ => "microphone",
+    };
+    format!("{site} wants to use your {device}.")
 }
 
 /// Names the site behind a page dialog; a port that is not the scheme's own is shown too.
@@ -260,6 +276,18 @@ pub fn parent_window(command: &Command) -> Result<Option<isize>, &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capture_questions_name_the_devices() {
+        assert_eq!(
+            capture_question("a.example", true, true),
+            "a.example wants to use your camera and microphone."
+        );
+        assert_eq!(
+            capture_question("a.example", false, true),
+            "a.example wants to use your microphone."
+        );
+    }
 
     #[test]
     fn dialogs_name_their_site() {

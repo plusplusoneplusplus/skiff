@@ -11,8 +11,8 @@ use objc2::runtime::{AnyObject, Bool, Sel};
 use objc2::{sel, MainThreadMarker, MainThreadOnly, Message};
 use objc2_app_kit::{
     NSAlert, NSAlertFirstButtonReturn, NSApplication, NSEventModifierFlags, NSMenu, NSMenuItem,
-    NSModalResponse, NSModalResponseCancel, NSModalResponseOK, NSOpenPanel, NSSecureTextField,
-    NSTextField, NSView, NSWindow,
+    NSModalResponse, NSModalResponseCancel, NSModalResponseOK, NSOpenPanel, NSPrintInfo,
+    NSSecureTextField, NSTextField, NSView, NSWindow,
 };
 use objc2_foundation::{
     NSArray, NSPoint, NSRect, NSSize, NSString, NSURLAuthenticationChallenge,
@@ -20,7 +20,9 @@ use objc2_foundation::{
     NSURLAuthenticationMethodHTTPDigest, NSURLAuthenticationMethodNTLM, NSURLCredential,
     NSURLCredentialPersistence, NSURLSessionAuthChallengeDisposition, NSURL,
 };
-use objc2_web_kit::{WKFrameInfo, WKOpenPanelParameters};
+use objc2_web_kit::{
+    WKFrameInfo, WKMediaCaptureType, WKOpenPanelParameters, WKPermissionDecision, WKSecurityOrigin,
+};
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -86,6 +88,29 @@ impl View {
         );
     }
 
+    /// The system's print sheet, for `window.print()`, Cmd+P and the `print` command.
+    pub(super) fn print(&self) -> Result<(), &'static str> {
+        if !self.can_ask() {
+            return Err("Browser view is not visible.");
+        }
+        let typing = self.panel.really_key();
+        let panel: &AnyObject = &self.panel;
+        unsafe {
+            let print = self.webview.printOperationWithPrintInfo(&NSPrintInfo::sharedPrintInfo());
+            // The printing view starts out empty-sized, which prints blank pages.
+            if let Some(view) = print.view() {
+                view.setFrame(self.webview.bounds());
+            }
+            print.runOperationModalForWindow_delegate_didRunSelector_contextInfo(
+                &self.panel,
+                typing.then_some(panel),
+                typing.then_some(sel!(printOperationDidRun:success:contextInfo:)),
+                std::ptr::null_mut(),
+            );
+        }
+        Ok(())
+    }
+
     /// Cancels every open sheet; its page is going away.
     pub(super) fn dismiss_dialogs(&self) {
         let dialogs = std::mem::take(&mut *self.dialogs.borrow_mut());
@@ -94,6 +119,10 @@ impl View {
                 answer(false);
             }
             self.panel.endSheet_returnCode(&dialog.sheet, NSModalResponseCancel);
+        }
+        // What is left is the print sheet.
+        if let Some(sheet) = self.panel.attachedSheet() {
+            self.panel.endSheet_returnCode(&sheet, NSModalResponseCancel);
         }
     }
 }
@@ -206,6 +235,39 @@ impl NavigationDelegate {
                 handler.call((urls,))
             },
         );
+    }
+
+    /// Camera and microphone. macOS asks once more for the app itself, the first time.
+    pub(super) fn page_capture(
+        &self,
+        origin: &WKSecurityOrigin,
+        kind: WKMediaCaptureType,
+        handler: &DynBlock<dyn Fn(WKPermissionDecision)>,
+    ) {
+        let Some(view) = self.asking_view() else {
+            return handler.call((WKPermissionDecision::Deny,));
+        };
+        let both = kind == WKMediaCaptureType::CameraAndMicrophone;
+        let site = unsafe { origin.host() }.to_string();
+        let alert = NSAlert::new(self.mtm());
+        alert.setMessageText(&NSString::from_str(&crate::macos::protocol::capture_question(
+            &site,
+            both || kind == WKMediaCaptureType::Camera,
+            both || kind == WKMediaCaptureType::Microphone,
+        )));
+        alert.addButtonWithTitle(&NSString::from_str("Allow"));
+        // Return must not grant a camera to a page that asks while the user types.
+        alert.buttons().objectAtIndex(0).setKeyEquivalent(&NSString::from_str(""));
+        let refuse = alert.addButtonWithTitle(&NSString::from_str("Don’t Allow"));
+        refuse.setKeyEquivalent(&NSString::from_str("\u{1b}"));
+        let handler = handler.copy();
+        view.present_alert(&alert, move |accepted| {
+            handler.call((if accepted {
+                WKPermissionDecision::Grant
+            } else {
+                WKPermissionDecision::Deny
+            },))
+        });
     }
 
     /// HTTP sign-in (Basic, Digest, NTLM). Certificates and the rest keep WebKit's handling.
@@ -341,6 +403,8 @@ pub(super) fn install_edit_menu(app: &NSApplication, mtm: MainThreadMarker) {
         item.setTag(tag);
         edit.addItem(&item);
     }
+    edit.addItem(&NSMenuItem::separatorItem(mtm));
+    edit.addItem(&menu_item("Print…", sel!(printPage:), "p", NSEventModifierFlags::Command, mtm));
     let main = NSMenu::new(mtm);
     // The first item is always the application menu; this app has nothing to put there.
     main.addItem(&NSMenuItem::new(mtm));
