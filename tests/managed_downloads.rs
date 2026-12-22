@@ -80,6 +80,9 @@ impl Fixture {
             while !stopped.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((mut socket, _)) => connections.push(thread::spawn(move || {
+                        // Windows sockets inherit the listener's non-blocking mode, which
+                        // would drop a request that has not arrived yet.
+                        socket.set_nonblocking(false).unwrap();
                         socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
                         let mut request = [0u8; 8192];
                         let Ok(count) = socket.read(&mut request) else { return };

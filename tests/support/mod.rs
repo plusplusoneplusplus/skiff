@@ -1,5 +1,9 @@
 //! Drives the real helper binary against a local web server, on whichever engine this
 //! platform has. Tests speak the shared parts of the protocol.
+
+// Each test file uses its own part of this.
+#![allow(dead_code)]
+
 use serde_json::{json, Value};
 use std::{
     collections::{HashMap, VecDeque},
@@ -126,8 +130,16 @@ fn serve(pages: &'static [(&'static str, &'static str)]) -> String {
                 let request = String::from_utf8_lossy(&request[..count]).into_owned();
                 let path = request.split_whitespace().nth(1).unwrap_or("/");
                 let page = pages.iter().find(|(known, _)| *known == path);
-                let (status, body) =
-                    page.map_or(("404 Not Found", ""), |(_, body)| ("200 OK", *body));
+                // user:secret opens the pages under /private.
+                let allowed = !path.starts_with("/private")
+                    || request.contains("Authorization: Basic dXNlcjpzZWNyZXQ=");
+                let (status, body) = match page {
+                    None => ("404 Not Found", ""),
+                    Some(_) if !allowed => {
+                        ("401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"test\"", "")
+                    }
+                    Some((_, body)) => ("200 OK", *body),
+                };
                 let _ = write!(
                     socket,
                     "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -203,6 +215,11 @@ impl Helper {
         let bounds = self.parent.bounds();
         self.ok(json!({ "op": "bounds", "viewId": view, "bounds": bounds }));
         self.loaded(view, path);
+    }
+
+    /// Where `open` puts a view.
+    pub fn bounds(&self) -> Value {
+        self.parent.bounds()
     }
 
     pub fn loaded(&mut self, view: &str, path: &str) {

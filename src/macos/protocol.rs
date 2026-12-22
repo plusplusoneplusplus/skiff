@@ -439,6 +439,15 @@ pub fn allowed_page_zoom(percent: f64) -> bool {
     percent.is_finite() && (50.0..=200.0).contains(&percent) && (percent - 50.0) % 25.0 == 0.0
 }
 
+/// Names the site behind a page dialog; a port that is not the scheme's own is shown too.
+pub fn dialog_title(host: &str, port: isize) -> String {
+    match (host, port) {
+        ("", _) => "This page says".into(),
+        (host, 0 | 80 | 443) => format!("{host} says"),
+        (host, port) => format!("{host}:{port} says"),
+    }
+}
+
 pub fn wire_title(title: &str) -> String {
     title.chars().take(4096).collect()
 }
@@ -736,6 +745,14 @@ pub fn availability(macos_major: Option<u64>) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dialogs_name_their_site() {
+        assert_eq!(dialog_title("example.com", 0), "example.com says");
+        assert_eq!(dialog_title("example.com", 443), "example.com says");
+        assert_eq!(dialog_title("localhost", 5173), "localhost:5173 says");
+        assert_eq!(dialog_title("", 0), "This page says");
+    }
 
     #[test]
     fn restricted_ports_follow_the_fetch_bad_port_list() {
