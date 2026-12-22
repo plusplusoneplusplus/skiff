@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Linked into the macOS binary. WebKit offers pages no camera or microphone without
+     these. No bundle identifier: WebKit would look for the profile's data under it. -->
+<plist version="1.0">
+<dict>
+	<key>NSCameraUsageDescription</key>
+	<string>A web page you allowed wants to use the camera.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>A web page you allowed wants to use the microphone.</string>
+</dict>
+</plist>

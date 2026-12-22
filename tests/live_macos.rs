@@ -165,3 +165,52 @@ fn a_site_behind_http_sign_in_asks_for_the_password() {
     helper.until("tab", "document.title === 'Private'");
     helper.quit();
 }
+
+#[test]
+#[ignore = "needs a desktop session"]
+fn a_page_asks_before_it_uses_the_microphone() {
+    let mut helper = focused();
+    assert_eq!(helper.evaluate("tab", "typeof navigator.mediaDevices?.getUserMedia"), "function");
+    let ask = "var heard; navigator.mediaDevices.getUserMedia({ audio: true })
+        .then(() => heard = 'granted', error => heard = error.name); 0";
+    helper.evaluate("tab", ask);
+    view_state(&mut helper, "dialogs", json!(1));
+    keys("key code 53");
+    helper.until("tab", "heard === 'NotAllowedError'");
+    // Nobody can answer for a hidden page.
+    helper.ok(json!({ "op": "bounds", "viewId": "tab", "bounds": null }));
+    helper.evaluate("tab", ask);
+    helper.until("tab", "typeof heard === 'string'");
+    helper.quit();
+}
+
+#[test]
+#[ignore = "needs a desktop session"]
+fn printing_opens_the_system_sheet() {
+    let mut helper = focused();
+    for start in ["page", "key", "command"] {
+        match start {
+            "page" => {
+                helper.evaluate("tab", "setTimeout(() => window.print(), 50); 0");
+            }
+            "key" => keys("keystroke \"p\" using command down"),
+            _ => {
+                helper.ok(json!({ "op": "print", "viewId": "tab" }));
+            }
+        }
+        view_state(&mut helper, "sheet", json!(true));
+        keys("key code 53");
+        view_state(&mut helper, "sheet", json!(false));
+    }
+    helper.ok(json!({ "op": "bounds", "viewId": "tab", "bounds": null }));
+    let hidden = helper.request(json!({ "op": "print", "viewId": "tab" }));
+    assert_eq!(hidden["reason"], "invalid", "{hidden}");
+    // Closing the tab closes the sheet with it.
+    let bounds = helper.bounds();
+    helper.ok(json!({ "op": "bounds", "viewId": "tab", "bounds": bounds }));
+    helper.ok(json!({ "op": "print", "viewId": "tab" }));
+    view_state(&mut helper, "sheet", json!(true));
+    helper.ok(json!({ "op": "close", "viewId": "tab" }));
+    helper.open("tab", "/");
+    helper.quit();
+}
