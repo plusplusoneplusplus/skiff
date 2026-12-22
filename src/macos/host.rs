@@ -2239,6 +2239,35 @@ fn ns_cookie(
     unsafe { NSHTTPCookie::cookieWithProperties(&properties) }
 }
 
+/// A stored cookie for main; none for one that has expired.
+fn cookie_json(cookie: &objc2_foundation::NSHTTPCookie, now: f64) -> Option<serde_json::Value> {
+    use objc2_foundation::{NSHTTPCookieSameSiteLax, NSHTTPCookieSameSiteStrict};
+    let expiry = cookie.expiresDate().map(|date| date.timeIntervalSince1970());
+    if expiry.is_some_and(|expiry| expiry <= now) {
+        return None;
+    }
+    // WebKit reports no policy both for SameSite=None and for a cookie that named none.
+    let same_site = cookie.sameSitePolicy().and_then(|policy| {
+        if *policy == *unsafe { NSHTTPCookieSameSiteLax } {
+            Some("lax")
+        } else if *policy == *unsafe { NSHTTPCookieSameSiteStrict } {
+            Some("strict")
+        } else {
+            None
+        }
+    });
+    Some(json!({
+        "name": cookie.name().to_string(),
+        "value": cookie.value().to_string(),
+        "domain": cookie.domain().to_string(),
+        "path": cookie.path().to_string(),
+        "secure": cookie.isSecure(),
+        "httpOnly": cookie.isHTTPOnly(),
+        "sameSite": same_site,
+        "expirationDate": expiry,
+    }))
+}
+
 /// Ops on the profile's shared data store rather than one view.
 fn profile_command(command: &Command, mtm: MainThreadMarker) -> Result<(), &'static str> {
     let store = data_store(mtm)?;
@@ -2300,6 +2329,32 @@ fn profile_command(command: &Command, mtm: MainThreadMarker) -> Result<(), &'sta
             );
             unsafe { store.httpCookieStore().getAllCookies(&done) };
         }
+        // The one op that returns cookie values. Main asks only after the user agreed to share the site.
+        "site-cookies" => {
+            let site = command
+                .url
+                .as_deref()
+                .filter(|url| protocol::allowed_url(url, false))
+                .and_then(|url| url::Url::parse(url).ok())
+                .and_then(|url| url.host_str().map(str::to_string))
+                .ok_or("An HTTP(S) URL is required.")?;
+            let done = RcBlock::new(
+                move |cookies: std::ptr::NonNull<
+                    objc2_foundation::NSArray<objc2_foundation::NSHTTPCookie>,
+                >| {
+                    let now = objc2_foundation::NSDate::now().timeIntervalSince1970();
+                    let cookies = unsafe { cookies.as_ref() }
+                        .iter()
+                        .filter(|cookie| {
+                            protocol::cookie_of_site(&site, &cookie.domain().to_string())
+                        })
+                        .filter_map(|cookie| cookie_json(&cookie, now))
+                        .collect::<Vec<_>>();
+                    protocol::reply(id, Some(json!({ "cookies": cookies })));
+                },
+            );
+            unsafe { store.httpCookieStore().getAllCookies(&done) };
+        }
         "clear" => {
             let done = RcBlock::new(move || protocol::success(id));
             unsafe {
@@ -2330,7 +2385,7 @@ fn dispatch(command: Command) {
             Ok(()) => protocol::success(command.id),
             Err(message) => protocol::failure(command.id, "invalid", message),
         },
-        "import-profile-cookies" | "cookie-count" | "clear" => {
+        "import-profile-cookies" | "cookie-count" | "site-cookies" | "clear" => {
             if let Err(message) = profile_command(&command, main_thread()) {
                 protocol::failure(command.id, "invalid", message);
             }

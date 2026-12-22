@@ -119,6 +119,14 @@ pub fn cookie_matches(url: &url::Url, domain: &str, path: &str, secure: bool) ->
     domain_match && path_match
 }
 
+/// Whether a cookie belongs to `site` or one of its subdomains, whatever its path.
+/// `domain` uses NSHTTPCookie's form, with or without a leading dot.
+pub fn cookie_of_site(site: &str, domain: &str) -> bool {
+    let domain = domain.strip_prefix('.').unwrap_or(domain).to_ascii_lowercase();
+    let site = site.to_ascii_lowercase();
+    domain == site || domain.ends_with(&format!(".{site}"))
+}
+
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum MouseAction {
@@ -815,6 +823,16 @@ mod tests {
         assert!(!cookie_matches(&page, ".example.com", "/admin", false));
         assert!(!cookie_matches(&url("http://app.example.com/"), ".example.com", "/", true));
         assert!(cookie_matches(&url("http://app.example.com/"), ".example.com", "/", false));
+    }
+
+    #[test]
+    fn a_site_owns_its_own_and_its_subdomains_cookies() {
+        for domain in ["example.com", ".example.com", "app.example.com", ".App.Example.com"] {
+            assert!(cookie_of_site("example.com", domain), "{domain}");
+        }
+        for domain in ["com", ".com", "notexample.com", ".example.com.evil.test", ""] {
+            assert!(!cookie_of_site("example.com", domain), "{domain}");
+        }
     }
 
     fn read(input: &[u8]) -> Option<std::result::Result<Command, &'static str>> {
