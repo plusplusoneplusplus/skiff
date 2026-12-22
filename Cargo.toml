@@ -17,6 +17,11 @@ name = "managed_downloads"
 path = "tests/managed_downloads.rs"
 required-features = ["native-host"]
 
+[[test]]
+name = "live_page"
+path = "tests/live_page.rs"
+required-features = ["native-host"]
+
 [features]
 default = ["native-host"]
 native-host = ["dep:webview2-com", "dep:windows", "dep:objc2", "dep:objc2-foundation", "dep:objc2-app-kit", "dep:objc2-web-kit", "dep:objc2-core-foundation", "dep:objc2-security", "dep:objc2-core-graphics", "dep:block2", "dep:dispatch2"]

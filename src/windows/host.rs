@@ -936,7 +936,7 @@ pub fn run() -> HostResult<()> {
                         }
                     }
                 }
-                Ok(Some(Err(message))) => protocol::failure(0, "invalid", message),
+                Ok(Some(Err(rejected))) => protocol::emit(skiff::transport::rejection(&rejected)),
                 Ok(None) => break,
                 Err(error) => {
                     eprintln!("Browser command input failed: {error}");
@@ -1348,6 +1348,11 @@ fn dispatch(state: &State, command: Command) {
     match result {
         Ok(()) => protocol::success(command.id),
         Err(error) => {
+            // A refused argument or unknown op is the command's problem, not the page's.
+            if protocol::rejected_argument(error.code().0) {
+                protocol::failure(command.id, "invalid", "The browser command was rejected.");
+                return;
+            }
             view.fail("runtime-crashed", error.to_string());
             protocol::failure(command.id, "runtime-crashed", error);
         }
@@ -1977,6 +1982,10 @@ fn wire_view(view: &Rc<View>, state: &State) -> Result<()> {
                     let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED;
                     if let Some(args) = args {
                         let _ = args.ProcessFailedKind(&mut kind);
+                    }
+                    if !protocol::page_process_failed(kind.0) {
+                        eprintln!("WebView2 process failed ({}); the runtime recovers it.", kind.0);
+                        return Ok(());
                     }
                     if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED {
                         if let Some(host) = view.host.upgrade() {

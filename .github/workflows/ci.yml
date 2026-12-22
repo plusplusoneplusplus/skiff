@@ -5,7 +5,7 @@ on:
   push:
     branches: [main]
   schedule:
-    # Weekly, so macOS (run only on main) and new advisories are checked even when nothing merges.
+    # Weekly, so new advisories and runner images are checked even when nothing merges.
     - cron: "0 9 * * 1"
   workflow_dispatch:
 
@@ -28,9 +28,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # macOS runners are scarce on this account: PRs run Linux and Windows,
-        # main, the weekly run and manual runs add macOS (the WKWebView backend).
-        os: ${{ github.event_name == 'pull_request' && fromJSON('["ubuntu-latest","windows-latest"]') || fromJSON('["ubuntu-latest","windows-latest","macos-latest"]') }}
+        os: [ubuntu-latest, windows-latest, macos-latest]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -40,16 +38,20 @@ jobs:
       - name: Check, lint and test
         shell: bash
         run: scripts/ci.sh
+      - name: Open real pages
+        # Drives the built helper in the platform's own engine; Linux has none.
+        if: runner.os != 'Linux'
+        run: cargo test --locked --no-fail-fast --tests -- --ignored --test-threads=1
 
   audit:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
       - name: Audit dependencies
-        run: |
-          cargo install cargo-audit --locked
-          cargo audit
+        run: cargo audit
 
   ci:
     # The single required check.
