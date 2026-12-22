@@ -3,6 +3,7 @@
 //! malformed yields `None`.
 
 use serde_json::{json, Value};
+use skiff_rules::der::element;
 
 const MAX_NAME_CHARS: usize = 256;
 
@@ -28,28 +29,6 @@ pub fn summary(der: &[u8]) -> Option<Value> {
         "validStart": valid_start,
         "validExpiry": valid_expiry,
     }))
-}
-
-/// Splits one DER element with the expected tag into (contents, rest).
-fn element(input: &[u8], tag: u8) -> Option<(&[u8], &[u8])> {
-    let (&found, input) = input.split_first()?;
-    if found != tag {
-        return None;
-    }
-    let (&first, mut input) = input.split_first()?;
-    let length = if first < 0x80 {
-        first as usize
-    } else {
-        let count = (first & 0x7F) as usize;
-        if count == 0 || count > 4 || input.len() < count {
-            return None;
-        }
-        let length =
-            input[..count].iter().fold(0usize, |length, byte| length << 8 | *byte as usize);
-        input = &input[count..];
-        length
-    };
-    (input.len() >= length).then(|| input.split_at(length))
 }
 
 /// Any element: (tag, contents, rest).

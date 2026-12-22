@@ -9,6 +9,7 @@ use crate::transport::{
 };
 use serde::Deserialize;
 use serde_json::Value;
+use skiff_rules::cookies;
 use std::io;
 
 /// Raised when a change would break a caller written for the previous version. Additions
@@ -172,30 +173,18 @@ pub fn import_cookie_domain(cookie: &ImportCookie) -> Option<String> {
 /// RFC 6265 domain and path matching for counting the cookies a URL would send.
 /// `domain` uses NSHTTPCookie's form: a leading dot means the domain and its subdomains.
 pub fn cookie_matches(url: &url::Url, domain: &str, path: &str, secure: bool) -> bool {
-    let Some(host) = url.host_str().map(str::to_ascii_lowercase) else {
+    let Some(host) = url.host_str() else {
         return false;
     };
-    if secure && url.scheme() != "https" {
-        return false;
-    }
-    let domain = domain.to_ascii_lowercase();
-    let domain_match = match domain.strip_prefix('.') {
-        Some(base) => host == base || host.ends_with(&format!(".{base}")),
-        None => host == domain,
-    };
-    let request_path = url.path();
-    let path_match = request_path == path
-        || (request_path.starts_with(path)
-            && (path.ends_with('/') || request_path[path.len()..].starts_with('/')));
-    domain_match && path_match
+    (!secure || url.scheme() == "https")
+        && cookies::domain_matches(host.as_bytes(), domain.as_bytes())
+        && cookies::path_matches(url.path().as_bytes(), path.as_bytes())
 }
 
 /// Whether a cookie belongs to `site` or one of its subdomains, whatever its path.
 /// `domain` uses NSHTTPCookie's form, with or without a leading dot.
 pub fn cookie_of_site(site: &str, domain: &str) -> bool {
-    let domain = domain.strip_prefix('.').unwrap_or(domain).to_ascii_lowercase();
-    let site = site.to_ascii_lowercase();
-    domain == site || domain.ends_with(&format!(".{site}"))
+    cookies::of_site(site.as_bytes(), domain.as_bytes())
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
@@ -378,16 +367,18 @@ pub fn allowed_control_turn(turn: Option<&str>) -> bool {
 /// approval. Same-host loads stay on an already-shown site; back/forward and reload are not
 /// new pages unless they redirect. Non-HTTP(S) targets are never asked about.
 pub fn gate_navigation(current: &str, target: &str, new_document: bool) -> bool {
-    if !new_document || !allowed_url(target, false) {
-        return false;
-    }
     let host = |value: &str| {
         url::Url::parse(value)
             .ok()
             .filter(|url| matches!(url.scheme(), "http" | "https"))
-            .and_then(|url| url.host_str().map(str::to_ascii_lowercase))
+            .and_then(|url| url.host_str().map(str::to_string))
     };
-    host(current).is_none() || host(current) != host(target)
+    let Some(to) = host(target).filter(|_| allowed_url(target, false)) else { return false };
+    cookies::needs_approval(
+        new_document,
+        host(current).as_deref().map(str::as_bytes),
+        to.as_bytes(),
+    )
 }
 
 /// Exact origins approved for one view's active control lease, never shared across views.

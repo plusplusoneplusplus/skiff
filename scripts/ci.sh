@@ -9,12 +9,12 @@ echo "::group::Check formatting"
 cargo fmt --all -- --check
 
 step "Lint"
-cargo clippy --locked --all-targets -- -D warnings
-cargo clippy --locked --no-default-features --all-targets -- -D warnings
+cargo clippy --workspace --locked --all-targets -- -D warnings
+cargo clippy --workspace --locked --no-default-features --all-targets -- -D warnings
 
 step "Tests, with and without the native host"
-cargo test --locked
-cargo test --locked --no-default-features
+cargo test --workspace --locked
+cargo test --workspace --locked --no-default-features
 
 step "Build the helper"
 cargo build --locked --release
