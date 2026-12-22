@@ -1,6 +1,6 @@
-//! Frame tree from the per-frame tracking script. WebKit has no public frame tree, so every
-//! document reports itself (with its `WKFrameInfo`) and parents report which of their
-//! frame elements a child document loaded into. A frame id is stable while its owner
+//! Frame tree from the per-frame tracking script. Every document reports itself (with the
+//! engine's handle for it) and parents report which of their frame elements a child
+//! document loaded into. A frame id is stable while its owner
 //! element lives: `main` for the top level, `<parent id>/<owner>` below it.
 
 use serde::Deserialize;
@@ -21,16 +21,22 @@ pub const FRAME_HANDLER: &str = "skiffFrames";
 /// Document-start script for every frame. It names the document with a random token,
 /// reports it, tells its parent window the token, and maps child tokens it hears back
 /// to its own frame elements. `owner(id)` resolves an owner element for control calls.
-pub const FRAME_SCRIPT: &str = r#"(() => {
+/// `post` is the function that hands the helper one string.
+pub fn script(post: &str) -> String {
+    FRAME_SCRIPT.replacen("skiffPost", post, 1)
+}
+
+/// A document that comes back from the back/forward cache announces itself again: it said
+/// it was gone when it left.
+const FRAME_SCRIPT: &str = r#"(() => {
 const key = Symbol.for('skiff.frame');
 if (Object.prototype.hasOwnProperty.call(globalThis, key)) return;
 const token = Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, '0')).join('');
 const owners = new Map();
 const ids = new WeakMap();
 let next = 0;
-const post = message => { try { window.webkit.messageHandlers.skiffFrames.postMessage(JSON.stringify(message)); } catch {} };
+const post = message => { try { skiffPost(JSON.stringify(message)); } catch {} };
 Object.defineProperty(globalThis, key, { value: Object.freeze({ token, owner: id => owners.get(id)?.deref() }) });
-post({ kind: 'document', token, url: location.href, origin: location.origin, name: String(window.name).slice(0, 1024) });
 addEventListener('message', event => {
   const data = event.data;
   if (!data || typeof data !== 'object' || typeof data.skiffFrameChild !== 'string' || !event.source) return;
@@ -44,7 +50,13 @@ addEventListener('message', event => {
   }
 }, true);
 addEventListener('pagehide', () => post({ kind: 'gone', token }), true);
-if (window.parent !== window) window.parent.postMessage({ skiffFrameChild: token }, '*');
+const announce = () => {
+  const main = window.parent === window;
+  post({ kind: 'document', token, main, url: location.href, origin: location.origin, name: String(window.name).slice(0, 1024) });
+  if (!main) window.parent.postMessage({ skiffFrameChild: token }, '*');
+};
+addEventListener('pageshow', event => { if (event.persisted) announce(); }, true);
+announce();
 })();"#;
 
 /// One validated message from the tracking script.
@@ -58,6 +70,9 @@ pub enum FrameMessage {
         /// The frame's name (`window.name`) when the document started, like CDP's `Frame.name`.
         #[serde(default)]
         name: String,
+        /// The document has no parent. Only for engines that do not say so themselves.
+        #[serde(default)]
+        main: bool,
     },
     Child {
         token: String,
@@ -80,7 +95,7 @@ pub fn frame_message(body: &str) -> Option<FrameMessage> {
     }
     let message: FrameMessage = serde_json::from_str(body).ok()?;
     let ok = match &message {
-        FrameMessage::Document { token, url, origin, name } => {
+        FrameMessage::Document { token, url, origin, name, .. } => {
             valid_token(token) && url.len() <= 8192 && origin.len() <= 1024 && name.len() <= 4096
         }
         FrameMessage::Child { token, child, owner } => {
@@ -218,6 +233,23 @@ impl<T: Clone> FrameTracker<T> {
     pub fn info(&self, frame_id: &str) -> Option<T> {
         let frame = self.frames.get(frame_id)?;
         self.documents.get(&frame.token).map(|document| document.info.clone())
+    }
+
+    /// The frame element that holds a child frame: its parent's handle and the owner id.
+    pub fn owner(&self, frame_id: &str) -> Option<(T, u32)> {
+        let frame = self.frames.get(frame_id)?;
+        Some((self.info(frame.parent.as_deref()?)?, frame.owner?))
+    }
+
+    /// Every document whose handle matches went away without saying so.
+    pub fn gone_where(&mut self, lost: impl Fn(&T) -> bool) -> Vec<FrameEvent> {
+        let tokens: Vec<String> = self
+            .documents
+            .iter()
+            .filter(|(_, document)| lost(&document.info))
+            .map(|(token, _)| token.clone())
+            .collect();
+        tokens.iter().flat_map(|token| self.gone(token)).collect()
     }
 
     /// Current frames, parents before children.
@@ -409,6 +441,17 @@ mod tests {
         assert_eq!(snapshot[3]["origin"], "https://d");
         assert_eq!(snapshot[1]["name"], "named");
         assert_eq!(snapshot[3]["name"], "");
+        assert_eq!(frames.owner("main/2/1"), Some((3, 1)));
+        assert_eq!(frames.owner("main"), None);
+        assert_eq!(ids(&frames.gone_where(|info| *info >= 3)), ["-main/2/1", "-main/2"]);
+        assert_eq!(frames.snapshot().len(), 2);
+    }
+
+    #[test]
+    fn the_script_posts_through_the_given_function() {
+        let script = script("window.host.post");
+        assert!(script.contains("try { window.host.post(JSON.stringify(message)); }"));
+        assert!(!script.contains("skiffPost"));
     }
 
     #[test]
