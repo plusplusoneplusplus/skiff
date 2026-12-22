@@ -14,9 +14,37 @@ pub fn output_failed() -> bool {
     OUTPUT_FAILED.load(Ordering::Relaxed)
 }
 
+/// A line that is not a usable command. It never affects the views or the helper.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Rejected {
+    /// The command's own id when the line carries a usable one.
+    pub id: Option<u64>,
+    pub message: &'static str,
+}
+
+/// Fails only the request a rejected line names. Id 0 means the helper itself failed, so
+/// a line without a usable id is reported as an event instead.
+pub fn rejection(rejected: &Rejected) -> Value {
+    match rejected.id {
+        Some(id) => serde_json::json!({
+            "id": id, "ok": false, "reason": "invalid", "message": rejected.message
+        }),
+        None => serde_json::json!({ "event": "command-rejected", "message": rejected.message }),
+    }
+}
+
+/// Reads the id alone, whatever else is wrong with the command.
+fn command_id(line: &[u8]) -> Option<u64> {
+    #[derive(serde::Deserialize)]
+    struct Id {
+        id: u64,
+    }
+    serde_json::from_slice::<Id>(line).ok().map(|command| command.id).filter(|id| *id > 0)
+}
+
 pub fn read_command<C: serde::de::DeserializeOwned>(
     input: &mut impl io::BufRead,
-) -> io::Result<Option<std::result::Result<C, &'static str>>> {
+) -> io::Result<Option<std::result::Result<C, Rejected>>> {
     let mut line = Vec::new();
     let mut bytes = 0usize;
     let mut oversized = false;
@@ -41,9 +69,13 @@ pub fn read_command<C: serde::de::DeserializeOwned>(
         }
     }
     if oversized {
-        return Ok(Some(Err("Browser command exceeds the transport limit.")));
+        let message = "Browser command exceeds the transport limit.";
+        return Ok(Some(Err(Rejected { id: None, message })));
     }
-    Ok(Some(serde_json::from_slice(&line).map_err(|_| "Invalid browser command.")))
+    Ok(Some(
+        serde_json::from_slice(&line)
+            .map_err(|_| Rejected { id: command_id(&line), message: "Invalid browser command." }),
+    ))
 }
 
 /// Leave shutdown to the engine's UI loop so pending native callbacks can be retired.
@@ -87,7 +119,10 @@ mod tests {
             if extra == 0 {
                 assert_eq!(first.unwrap().text, text);
             } else {
-                assert_eq!(first.unwrap_err(), "Browser command exceeds the transport limit.");
+                assert_eq!(
+                    first.unwrap_err().message,
+                    "Browser command exceeds the transport limit."
+                );
             }
             assert_eq!(read_command::<Command>(&mut input).unwrap().unwrap().unwrap().id, 2);
             assert!(read_command::<Command>(&mut input).unwrap().is_none());
@@ -103,12 +138,21 @@ mod tests {
 
     #[test]
     fn invalid_frames_do_not_echo_input_or_consume_the_following_frame() {
-        for line in [r#"{"id":1,"text":"private","unexpected":true}"#, "private", "\u{fffd}"] {
+        for (line, id) in [
+            (r#"{"id":1,"text":"private","unexpected":true}"#, Some(1)),
+            (r#"{"text":7,"id":9}"#, Some(9)),
+            (r#"{"id":0,"text":7}"#, None),
+            (r#"{"id":-1,"text":"private"}"#, None),
+            ("private", None),
+            ("\u{fffd}", None),
+        ] {
             let mut input = Cursor::new(format!("{line}\n{{\"id\":2,\"text\":\"next\"}}\n"));
-            assert_eq!(
-                read_command::<Command>(&mut input).unwrap().unwrap().unwrap_err(),
-                "Invalid browser command."
-            );
+            let rejected = read_command::<Command>(&mut input).unwrap().unwrap().unwrap_err();
+            assert_eq!(rejected, Rejected { id, message: "Invalid browser command." });
+            let reply = rejection(&rejected);
+            assert_eq!(reply["id"].as_u64(), id);
+            assert_eq!(reply.get("event").is_some(), id.is_none());
+            assert!(!reply.to_string().contains("private"));
             assert_eq!(read_command::<Command>(&mut input).unwrap().unwrap().unwrap().id, 2);
         }
     }

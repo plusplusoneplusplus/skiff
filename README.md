@@ -35,14 +35,22 @@ Unsolicited events identify their view with `viewId`. Send
 correlated annotation capture replies may use the 28 MB limit. Diagnostics go
 to stderr.
 
+A command that is malformed, unknown or refused fails alone with reason
+`invalid`; a line without a usable id is reported as a `command-rejected`
+event. A failure with id 0 means the helper itself cannot continue.
+
 Application authorization and download destination selection belong to the
 caller; the helper enforces its own native navigation and path checks.
 
 ## Development
 
 `scripts/ci.sh` runs what CI runs: formatting, clippy and tests with and
-without the native host. Pull requests run on Linux and Windows; `main` and a
-weekly run add macOS.
+without the native host, on Linux, Windows and macOS. CI then opens real pages in
+WebView2 and WKWebView, which needs a desktop session:
+
+```sh
+cargo test --tests -- --ignored --test-threads=1
+```
 
 History before this repository was created lives in CoC
 (`packages/coc-native/rust/skiff`, earlier `rust/webview2` and

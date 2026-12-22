@@ -3,15 +3,14 @@ use serde_json::Value;
 pub use skiff::cookies::{ImportCookie, SameSite};
 #[cfg(target_os = "macos")]
 pub use skiff::transport::output_failed;
+use skiff::transport::Rejected;
 pub use skiff::transport::{
     write_line, MAX_ANNOTATION_PIXELS, MAX_ANNOTATION_PNG_BYTES, MAX_CAPTURE_REPLY_BYTES,
     MAX_TRANSPORT_BYTES,
 };
 use std::io;
 
-pub fn read_command(
-    input: &mut impl io::BufRead,
-) -> io::Result<Option<Result<Command, &'static str>>> {
+pub fn read_command(input: &mut impl io::BufRead) -> io::Result<Option<Result<Command, Rejected>>> {
     skiff::transport::read_command(input)
 }
 
@@ -835,7 +834,7 @@ mod tests {
         }
     }
 
-    fn read(input: &[u8]) -> Option<std::result::Result<Command, &'static str>> {
+    fn read(input: &[u8]) -> Option<std::result::Result<Command, Rejected>> {
         read_command(&mut io::BufReader::with_capacity(64, input)).unwrap()
     }
 
@@ -850,10 +849,10 @@ mod tests {
         assert_eq!((command.id, command.op.as_str()), (7, "open"));
         assert_eq!(command.view_id.as_deref(), Some("view-1"));
         assert_eq!(
-            read(b"{\"id\":1,\"op\":\"quit\",\"script\":\"x\"}\n").unwrap().unwrap_err(),
+            read(b"{\"id\":1,\"op\":\"quit\",\"script\":\"x\"}\n").unwrap().unwrap_err().message,
             "Invalid browser command."
         );
-        assert_eq!(read(b"{invalid\n").unwrap().unwrap_err(), "Invalid browser command.");
+        assert_eq!(read(b"{invalid\n").unwrap().unwrap_err().message, "Invalid browser command.");
         assert!(read(b"").is_none());
         let bounds = read(br#"{"id":2,"op":"bounds","viewId":"v","bounds":{"x":1.5,"y":2,"width":300,"height":200}}"#)
             .unwrap()
@@ -870,7 +869,7 @@ mod tests {
         input.push_str("{\"id\":2,\"op\":\"quit\"}\n");
         let mut reader = io::BufReader::with_capacity(4096, input.as_bytes());
         assert_eq!(
-            read_command(&mut reader).unwrap().unwrap().unwrap_err(),
+            read_command(&mut reader).unwrap().unwrap().unwrap_err().message,
             "Browser command exceeds the transport limit."
         );
         assert_eq!(read_command(&mut reader).unwrap().unwrap().unwrap().id, 2);

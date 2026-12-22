@@ -89,7 +89,7 @@ pub fn run() -> HostResult<()> {
                 Ok(Some(Ok(command))) => {
                     DispatchQueue::main().exec_async(move || dispatch(command))
                 }
-                Ok(Some(Err(message))) => protocol::failure(0, "invalid", message),
+                Ok(Some(Err(rejected))) => protocol::emit(skiff::transport::rejection(&rejected)),
                 Ok(None) => break,
                 Err(error) => {
                     eprintln!("Browser command input failed: {error}");

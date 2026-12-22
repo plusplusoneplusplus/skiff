@@ -3,6 +3,7 @@ use serde_json::Value;
 pub use skiff::cookies::ImportCookie;
 #[cfg(any(test, all(target_os = "windows", target_arch = "x86_64")))]
 pub use skiff::cookies::SameSite;
+use skiff::transport::Rejected;
 pub use skiff::transport::{
     emit, MAX_ANNOTATION_PIXELS, MAX_ANNOTATION_PNG_BYTES, MAX_FAVICON_BYTES,
 };
@@ -13,10 +14,34 @@ pub use skiff::transport::output_failed;
 #[cfg(test)]
 use skiff::transport::MAX_TRANSPORT_BYTES;
 
-pub fn read_command(
-    input: &mut impl io::BufRead,
-) -> io::Result<Option<Result<Command, &'static str>>> {
+pub fn read_command(input: &mut impl io::BufRead) -> io::Result<Option<Result<Command, Rejected>>> {
     skiff::transport::read_command(input)
+}
+
+/// `E_INVALIDARG`: the helper or WebView2 refused the argument and changed nothing.
+pub fn rejected_argument(code: i32) -> bool {
+    code == 0x8007_0057_u32 as i32
+}
+
+/// Whether a `COREWEBVIEW2_PROCESS_FAILED_KIND` ends the page: the browser process (0) or
+/// its main-frame renderer (1) exited. WebView2 restarts the GPU, utility and frame
+/// processes itself, and an unresponsive page (2) can still recover.
+pub fn page_process_failed(kind: i32) -> bool {
+    matches!(kind, 0 | 1)
+}
+
+#[cfg(test)]
+mod failure_tests {
+    use super::*;
+
+    #[test]
+    fn only_lost_pages_and_native_failures_count_as_crashes() {
+        assert!(rejected_argument(-2147024809));
+        assert!(!rejected_argument(-2147467259)); // E_FAIL
+        for kind in 0..9 {
+            assert_eq!(page_process_failed(kind), kind < 2, "{kind}");
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize)]
@@ -569,7 +594,7 @@ mod tests {
             let mut input =
                 io::BufReader::with_capacity(113, io::Cursor::new(oversized + &command_line("42")));
             assert_eq!(
-                read_command(&mut input).unwrap().unwrap().unwrap_err(),
+                read_command(&mut input).unwrap().unwrap().unwrap_err().message,
                 "Browser command exceeds the transport limit."
             );
             let command = read_command(&mut input).unwrap().unwrap().unwrap();
@@ -583,7 +608,7 @@ mod tests {
     {
         let mut input = io::Cursor::new(format!("invalid\n{}", command_line("42").trim_end()));
         assert_eq!(
-            read_command(&mut input).unwrap().unwrap().unwrap_err(),
+            read_command(&mut input).unwrap().unwrap().unwrap_err().message,
             "Invalid browser command."
         );
         assert_eq!(read_command(&mut input).unwrap().unwrap().unwrap().id, 7);
