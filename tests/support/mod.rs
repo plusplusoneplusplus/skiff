@@ -109,7 +109,8 @@ mod platform {
         }
 
         pub fn bounds(&self) -> Value {
-            json!({ "x": 60, "y": 60, "width": 640, "height": 480 })
+            json!({ "x": 10, "y": 0, "width": 640, "height": 480,
+                "contentOrigin": { "x": 50, "y": 60 } })
         }
 
         pub fn pump(&self) {}
@@ -201,20 +202,24 @@ impl Helper {
             address: serve(pages),
             next_id: 1,
         };
-        helper.wait("ready", |event| event["event"] == "ready");
+        let ready = helper.wait("ready", |event| event["event"] == "ready");
+        assert_eq!(ready["protocol"], 1);
         helper
     }
 
     /// Opens `path` in a visible view and waits for its document.
     pub fn open(&mut self, view: &str, path: &str) {
-        let mut command = json!({
-            "op": "open", "viewId": view, "url": format!("{}{path}", self.address)
-        });
+        let url = format!("{}{path}", self.address);
+        self.open_url(view, &url);
+        self.loaded(view, path);
+    }
+
+    pub fn open_url(&mut self, view: &str, url: &str) {
+        let mut command = json!({ "op": "open", "viewId": view, "url": url });
         command.as_object_mut().unwrap().extend(self.parent.open().as_object().unwrap().clone());
         self.ok(command);
         let bounds = self.parent.bounds();
         self.ok(json!({ "op": "bounds", "viewId": view, "bounds": bounds }));
-        self.loaded(view, path);
     }
 
     /// Where `open` puts a view.

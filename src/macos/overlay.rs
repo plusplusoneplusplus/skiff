@@ -1,8 +1,5 @@
 use crate::macos::protocol::Bounds;
 
-/// Largest panel edge main may place, in points. Larger requests are rejected.
-pub const MAX_PANEL_EDGE: f64 = 16_384.0;
-
 /// A rectangle in AppKit screen coordinates (bottom-left origin of the primary display).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Frame {
@@ -10,16 +7,6 @@ pub struct Frame {
     pub y: f64,
     pub width: f64,
     pub height: f64,
-}
-
-pub fn valid_bounds(bounds: &Bounds) -> bool {
-    [bounds.x, bounds.y, bounds.width, bounds.height].iter().all(|value| value.is_finite())
-        && bounds.width >= 1.0
-        && bounds.height >= 1.0
-        && bounds.width <= MAX_PANEL_EDGE
-        && bounds.height <= MAX_PANEL_EDGE
-        && bounds.x.abs() <= 1_000_000.0
-        && bounds.y.abs() <= 1_000_000.0
 }
 
 /// Electron screen bounds use a top-left origin on the primary display; AppKit flips y.
@@ -170,22 +157,6 @@ mod tests {
         // Displays above or left of the primary have negative Electron coordinates.
         let above = to_appkit(&bounds(-1920.0, -1080.0, 300.0, 200.0), 1000.0);
         assert_eq!((above.x, above.y), (-1920.0, 1880.0));
-    }
-
-    #[test]
-    fn invalid_bounds_are_rejected() {
-        assert!(valid_bounds(&bounds(0.0, 0.0, 1.0, 1.0)));
-        assert!(valid_bounds(&bounds(-5000.0, -5000.0, MAX_PANEL_EDGE, 10.0)));
-        for invalid in [
-            bounds(0.0, 0.0, 0.0, 10.0),
-            bounds(0.0, 0.0, 10.0, 0.5),
-            bounds(0.0, 0.0, MAX_PANEL_EDGE + 1.0, 10.0),
-            bounds(f64::NAN, 0.0, 10.0, 10.0),
-            bounds(0.0, f64::INFINITY, 10.0, 10.0),
-            bounds(2_000_000.0, 0.0, 10.0, 10.0),
-        ] {
-            assert!(!valid_bounds(&invalid), "{invalid:?}");
-        }
     }
 
     #[test]
