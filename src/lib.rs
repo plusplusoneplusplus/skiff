@@ -24,8 +24,11 @@
 //! Profiles use `.skiff-profile-lock` for exclusive ownership. Application
 //! authorization and destination selection belong to the caller; the helper
 //! enforces its native navigation and path checks.
+pub mod certificate;
 pub mod cookies;
 pub mod downloads;
+pub mod evaluation;
+pub mod frames;
 pub mod history;
 pub mod protocol;
 pub mod transport;

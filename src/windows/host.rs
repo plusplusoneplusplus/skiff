@@ -1,5 +1,6 @@
 use crate::windows::{
     cleanup::complete_cleanup,
+    devtools,
     history::HistoryNavigation,
     protocol::{self, allowed_document, allowed_url, allowed_view_id, Command, ViewBounds},
 };
@@ -40,8 +41,11 @@ use windows::{
 type HostResult<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 type Result<T> = windows::core::Result<T>;
 type State = Rc<RefCell<Host>>;
+mod calls;
+mod cookies;
 #[path = "native_downloads.rs"]
 mod native_downloads;
+mod page;
 thread_local! { static WINDOWS: RefCell<HashMap<usize, Weak<View>>> = RefCell::new(HashMap::new()); }
 
 /// Unanswered navigations one view may hold; the oldest gives way.
@@ -104,6 +108,15 @@ struct View {
     favicon: RefCell<Option<String>>,
     /// Superseded documents and icon requests cannot publish a late icon.
     favicon_generation: Cell<u64>,
+    /// Keeps the page drawing while the view has no place on screen.
+    background: Cell<bool>,
+    /// The page has the keyboard.
+    focused: Cell<bool>,
+    /// `input` holds the mouse button down.
+    mouse_pressed: Cell<bool>,
+    /// The last failed load was refused for its certificate.
+    certificate_error: Cell<bool>,
+    frames: RefCell<Option<page::Frames>>,
 }
 
 impl View {
@@ -208,28 +221,17 @@ impl View {
                 {
                     return Ok(());
                 }
-                let Ok(session_args) =
-                    args.cast::<ICoreWebView2DevToolsProtocolEventReceivedEventArgs2>()
-                else {
+                if args.cast::<ICoreWebView2DevToolsProtocolEventReceivedEventArgs2>().is_err() {
                     view.cdp_failure("native-unavailable", "unsupported-runtime: frame control requires WebView2 session-qualified CDP events; selected engine unchanged.");
                     return Ok(());
-                };
-                let read = || unsafe {
-                    let mut session = PWSTR::null();
-                    session_args.SessionId(&mut session)?;
-                    let session = CoTaskMemPWSTR::from(session).to_string();
-                    let mut params = PWSTR::null();
-                    args.ParameterObjectAsJson(&mut params)?;
-                    let params = CoTaskMemPWSTR::from(params).to_string();
-                    Ok::<_, windows::core::Error>((session, params))
-                };
-                match read() {
+                }
+                match devtools_event(&args) {
                     Ok((session, params)) => {
                         let event = view.cdp_sessions.borrow_mut().event(
                             &view.id,
                             &method_name,
                             &params,
-                            (!session.is_empty()).then_some(session.as_str()),
+                            session.as_deref(),
                         );
                         match event {
                             Ok(Some(event)) => protocol::emit(event),
@@ -408,18 +410,22 @@ impl View {
         result
     }
 
-    fn snapshot(&self) -> Result<serde_json::Value> {
+    fn source(&self) -> Result<String> {
         let mut url = PWSTR::null();
+        unsafe { self.webview.Source(&mut url)? };
+        Ok(CoTaskMemPWSTR::from(url).to_string())
+    }
+
+    fn snapshot(&self) -> Result<serde_json::Value> {
+        let url = self.source()?;
         let mut title = PWSTR::null();
         let mut back = BOOL(0);
         let mut forward = BOOL(0);
         unsafe {
-            self.webview.Source(&mut url)?;
             self.webview.DocumentTitle(&mut title)?;
             self.webview.CanGoBack(&mut back)?;
             self.webview.CanGoForward(&mut forward)?;
         }
-        let url = CoTaskMemPWSTR::from(url).to_string();
         let title = protocol::wire_title(&CoTaskMemPWSTR::from(title).to_string());
         let error = self.error.borrow();
         let mut state = json!({
@@ -504,12 +510,8 @@ impl View {
         if self.closed.get() {
             return Ok(());
         }
-        let mut url = PWSTR::null();
+        let url = self.source()?;
         let mut title = PWSTR::null();
-        unsafe {
-            self.webview.Source(&mut url)?;
-        }
-        let url = CoTaskMemPWSTR::from(url).to_string();
         unsafe {
             self.webview.DocumentTitle(&mut title)?;
         }
@@ -538,6 +540,9 @@ impl View {
             }
         }
         *self.error.borrow_mut() = Some((code.to_string(), message.clone()));
+        if code == "runtime-crashed" {
+            self.stop_frames();
+        }
         protocol::emit(json!({ "event": "state", "viewId": self.id, "state": {
             "viewId": self.id, "engine": "webview2", "url": self.requested.borrow().clone(), "title": "",
             "canGoBack": false, "canGoForward": false, "loading": false, "error": message, "errorCode": code
@@ -554,9 +559,21 @@ impl View {
     }
 
     fn layout(&self, bounds: Option<ViewBounds>) -> Result<()> {
-        self.bounds.set(bounds);
+        // WebView2 stops drawing a hidden page, so one that works in the background is
+        // shown out of sight: a child window left of its parent's edge.
+        let background = bounds.is_none() && self.background.get() && !self.popup;
+        let previous = self.bounds.replace(bounds);
         unsafe {
-            let visible = bounds.is_some();
+            let visible = bounds.is_some() || background;
+            if background {
+                let mut size = RECT::default();
+                self.controller.Bounds(&mut size)?;
+                if previous.is_none() && size.right <= 0 {
+                    (size.right, size.bottom) = (1024, 768);
+                }
+                position_browser_window(self.window, -size.right - 64, 0, size.right, size.bottom)?;
+                self.controller.SetBounds(size)?;
+            }
             if let Some(bounds) = bounds {
                 let scale = GetDpiForWindow(self.parent) as f64 / 96.0;
                 let scaled = |value: f64| (value * scale.max(1.0)).round() as i32;
@@ -665,6 +682,7 @@ impl View {
             );
         }
         WINDOWS.with(|windows| windows.borrow_mut().remove(&(self.window.0 as usize)));
+        self.stop_frames();
         let subscriptions = self.clear_cdp_subscriptions();
         let downloads = self.host.upgrade().map(|host| host.borrow().downloads.clone());
         if let Some(downloads) = &downloads {
@@ -733,6 +751,22 @@ impl View {
             };
             complete_cleanup([controller, window])
         }
+    }
+}
+
+/// The session a DevTools event belongs to, none for the page's own, and its parameters.
+fn devtools_event(
+    args: &ICoreWebView2DevToolsProtocolEventReceivedEventArgs,
+) -> Result<(Option<String>, String)> {
+    let mut session = PWSTR::null();
+    let mut params = PWSTR::null();
+    unsafe {
+        args.cast::<ICoreWebView2DevToolsProtocolEventReceivedEventArgs2>()?
+            .SessionId(&mut session)?;
+        let session = CoTaskMemPWSTR::from(session).to_string();
+        args.ParameterObjectAsJson(&mut params)?;
+        let params = CoTaskMemPWSTR::from(params).to_string();
+        Ok(((!session.is_empty()).then_some(session), params))
     }
 }
 
@@ -1110,6 +1144,10 @@ fn dispatch(state: &State, command: Command) {
         }
         return;
     }
+    if cookies::is_read(&command.op) {
+        cookies::read(state, command);
+        return;
+    }
     let view = command.view_id.as_ref().and_then(|id| state.borrow().views.get(id).cloned());
     if command.op == "close" {
         let id = command.view_id.as_deref().unwrap_or_default();
@@ -1150,10 +1188,19 @@ fn dispatch(state: &State, command: Command) {
     }
     if (command.op == "cdp"
         || command.op == "capture-annotation"
+        || matches!(command.op.as_str(), "evaluate" | "frames" | "input" | "screenshot")
         || command.op == "cdp-subscribe" && command.enabled == Some(true))
         && view.error.borrow().as_ref().is_some_and(|(code, _)| code == "runtime-crashed")
     {
         protocol::failure(command.id, "runtime-crashed", "Browser page crashed.");
+        return;
+    }
+    if let Some(outcome) = view.page_command(&command) {
+        match outcome {
+            Ok(None) => {}
+            Ok(result) => protocol::reply(command.id, result),
+            Err(message) => protocol::failure(command.id, "invalid", message),
+        }
         return;
     }
     if command.op == "capture-annotation" {
@@ -1267,7 +1314,7 @@ fn dispatch(state: &State, command: Command) {
         return;
     }
     if command.op == "import-cookies" {
-        let result = import_cookies(&view, command.cookies.as_deref().unwrap_or_default());
+        let result = cookies::import(&view, command.cookies.as_deref().unwrap_or_default());
         match result {
             Ok(()) => protocol::success(command.id),
             Err(_) => protocol::failure(
@@ -1373,6 +1420,17 @@ fn dispatch(state: &State, command: Command) {
                 Some(bounds) if !bounds.valid() => Err(windows::core::Error::from(E_INVALIDARG)),
                 bounds => view.layout(bounds),
             },
+            "background" => match command.enabled {
+                Some(enabled) => {
+                    view.background.set(enabled);
+                    if view.bounds.get().is_none() && !view.popup {
+                        view.layout(None)
+                    } else {
+                        Ok(())
+                    }
+                }
+                None => Err(windows::core::Error::from(E_INVALIDARG)),
+            },
             "focus" => {
                 if view.popup {
                     let _ = ShowWindow(view.window, SW_RESTORE);
@@ -1396,47 +1454,6 @@ fn dispatch(state: &State, command: Command) {
             protocol::failure(command.id, "runtime-crashed", error);
         }
     }
-}
-
-fn import_cookies(view: &View, cookies: &[protocol::ImportCookie]) -> Result<()> {
-    if cookies.is_empty() || cookies.len() > protocol::MAX_IMPORT_COOKIES {
-        return Err(windows::core::Error::from(E_INVALIDARG));
-    }
-    unsafe {
-        let manager = view.webview.cast::<ICoreWebView2_2>()?.CookieManager()?;
-        // Prepare the whole batch before modifying the shared profile.
-        let mut prepared = Vec::with_capacity(cookies.len());
-        for item in cookies {
-            let url =
-                url::Url::parse(&item.url).map_err(|_| windows::core::Error::from(E_INVALIDARG))?;
-            let domain = item
-                .domain
-                .as_deref()
-                .or_else(|| url.host_str())
-                .ok_or_else(|| windows::core::Error::from(E_INVALIDARG))?;
-            let cookie = manager.CreateCookie(
-                &HSTRING::from(&item.name),
-                &HSTRING::from(&item.value),
-                &HSTRING::from(domain),
-                &HSTRING::from(&item.path),
-            )?;
-            cookie.SetIsSecure(item.secure)?;
-            cookie.SetIsHttpOnly(item.http_only)?;
-            cookie.SetSameSite(match item.same_site {
-                protocol::SameSite::Lax => COREWEBVIEW2_COOKIE_SAME_SITE_KIND_LAX,
-                protocol::SameSite::Strict => COREWEBVIEW2_COOKIE_SAME_SITE_KIND_STRICT,
-                protocol::SameSite::None => COREWEBVIEW2_COOKIE_SAME_SITE_KIND_NONE,
-            })?;
-            if let Some(expiry) = item.expiration_date {
-                cookie.SetExpires(expiry)?;
-            }
-            prepared.push(cookie);
-        }
-        for cookie in prepared {
-            manager.AddOrUpdateCookie(&cookie)?;
-        }
-    }
-    Ok(())
 }
 
 fn browser_environment_options() -> ICoreWebView2EnvironmentOptions {
@@ -1532,6 +1549,7 @@ fn start_controller(state: &State, command: Command, popup: Option<PopupRequest>
         .map(|value| HWND(value as *mut _));
     if command.op != "clear"
         && command.op != "import-profile-cookies"
+        && !cookies::is_read(&command.op)
         && parent.is_none_or(|parent| !unsafe { IsWindow(Some(parent)) }.as_bool())
     {
         startup_failure(state, &popup, command.id, "no-window", "Desktop window is closed.");
@@ -1633,6 +1651,11 @@ fn start_controller(state: &State, command: Command, popup: Option<PopupRequest>
                             held_gates: RefCell::new(Vec::new()),
                             favicon: RefCell::new(None),
                             favicon_generation: Cell::new(0),
+                            background: Cell::new(false),
+                            focused: Cell::new(false),
+                            mouse_pressed: Cell::new(false),
+                            certificate_error: Cell::new(false),
+                            frames: RefCell::new(None),
                         });
                         view.controller.SetIsVisible(false)?;
                         view.webview.Settings()?.SetIsWebMessageEnabled(false)?;
@@ -1649,8 +1672,14 @@ fn start_controller(state: &State, command: Command, popup: Option<PopupRequest>
                                 .cast::<ICoreWebView2Settings5>()?
                                 .SetIsPinchZoomEnabled(false)?;
                         }
+                        if cookies::is_read(&command.op) {
+                            let previous =
+                                callback_state.borrow_mut().profile_view.replace(view.clone());
+                            cookies::answer_read(&view, &command);
+                            return previous.map_or(Ok(()), |view| view.close());
+                        }
                         if command.op == "import-profile-cookies" {
-                            let imported = import_cookies(
+                            let imported = cookies::import(
                                 &view,
                                 command.cookies.as_deref().unwrap_or_default(),
                             );
@@ -1925,6 +1954,13 @@ fn wire_view(view: &Rc<View>, state: &State) -> Result<()> {
                 if !success.as_bool() {
                     let mut status = COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN;
                     args.WebErrorStatus(&mut status)?;
+                    view.certificate_error.set(matches!(
+                        status,
+                        COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_COMMON_NAME_IS_INCORRECT
+                            | COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_EXPIRED
+                            | COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_REVOKED
+                            | COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_IS_INVALID
+                    ));
                     if status != COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED {
                         *view.error.borrow_mut() = Some((
                             "navigation-failed".into(),
@@ -2046,9 +2082,20 @@ fn wire_view(view: &Rc<View>, state: &State) -> Result<()> {
         view.controller.add_GotFocus(
             &FocusChangedEventHandler::create(Box::new(move |_, _| {
                 if let Some(view) = weak.upgrade() {
+                    view.focused.set(true);
                     if !view.closed.get() {
                         protocol::emit(json!({ "event": "control-focused", "viewId": view.id }));
                     }
+                }
+                Ok(())
+            })),
+            &mut token,
+        )?;
+        let weak = Rc::downgrade(view);
+        view.controller.add_LostFocus(
+            &FocusChangedEventHandler::create(Box::new(move |_, _| {
+                if let Some(view) = weak.upgrade() {
+                    view.focused.set(false);
                 }
                 Ok(())
             })),

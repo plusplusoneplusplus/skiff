@@ -1,4 +1,3 @@
-use crate::macos::frames::{self, FrameEvent, FrameMessage, FrameTracker};
 use crate::macos::history::HistoryNavigation;
 use crate::macos::overlay::{self, Frame, PanelMode, Placement};
 use crate::macos::protocol::{self, Command};
@@ -9,14 +8,14 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Bool, ProtocolObject};
 use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadMarker, MainThreadOnly, Message};
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy,
+    NSApplication, NSApplicationActivationOptions, NSApplicationActivationPolicy,
     NSApplicationDidChangeScreenParametersNotification, NSAutoresizingMaskOptions,
     NSBackingStoreType, NSBitmapImageFileType, NSBitmapImageRep, NSButton, NSDeviceRGBColorSpace,
     NSEvent, NSEventModifierFlags, NSEventType, NSFloatingWindowLevel, NSGraphicsContext, NSImage,
-    NSImageCompressionFactor, NSMenuItem, NSNormalWindowLevel, NSPanel, NSResponder, NSScreen,
-    NSTextField, NSView, NSWindow, NSWindowCollectionBehavior, NSWindowDelegate,
-    NSWindowDidBecomeKeyNotification, NSWindowDidResignKeyNotification, NSWindowNumberListOptions,
-    NSWindowOrderingMode, NSWindowStyleMask, NSWorkspace,
+    NSImageCompressionFactor, NSMenuItem, NSNormalWindowLevel, NSPanel, NSResponder,
+    NSRunningApplication, NSScreen, NSTextField, NSView, NSWindow, NSWindowCollectionBehavior,
+    NSWindowDelegate, NSWindowDidBecomeKeyNotification, NSWindowDidResignKeyNotification,
+    NSWindowNumberListOptions, NSWindowOrderingMode, NSWindowStyleMask, NSWorkspace,
     NSWorkspaceActiveSpaceDidChangeNotification, NSWorkspaceDidActivateApplicationNotification,
 };
 use objc2_core_foundation::CGPoint;
@@ -38,6 +37,8 @@ use objc2_web_kit::{
     WKWindowFeatures,
 };
 use serde_json::json;
+use skiff::evaluation;
+use skiff::frames::{self, FrameEvent, FrameMessage, FrameTracker};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -460,7 +461,7 @@ fn frame_message(message: &WKScriptMessage) {
     let events = {
         let mut tracker = view.frames.borrow_mut();
         match parsed {
-            FrameMessage::Document { token, url, origin, name } => {
+            FrameMessage::Document { token, url, origin, name, .. } => {
                 let main = unsafe { info.isMainFrame() };
                 tracker.document(&token, info, &url, &origin, &name, main)
             }
@@ -497,6 +498,9 @@ fn deny_geolocation(configuration: &WKWebViewConfiguration, mtm: MainThreadMarke
     }
 }
 
+/// How the tracking script reaches the helper.
+const FRAME_POST: &str = "window.webkit.messageHandlers.skiffFrames.postMessage";
+
 /// Adds frame tracking to a tab's configuration; popups inherit it from WebKit's copy.
 fn track_frames(configuration: &WKWebViewConfiguration, mtm: MainThreadMarker) {
     let handler = FRAME_MESSAGES.with(|cell| {
@@ -507,7 +511,7 @@ fn track_frames(configuration: &WKWebViewConfiguration, mtm: MainThreadMarker) {
         let controller = configuration.userContentController();
         let script = WKUserScript::initWithSource_injectionTime_forMainFrameOnly_inContentWorld(
             WKUserScript::alloc(mtm),
-            &NSString::from_str(frames::FRAME_SCRIPT),
+            &NSString::from_str(&frames::script(FRAME_POST)),
             WKUserScriptInjectionTime::AtDocumentStart,
             false,
             &world,
@@ -1105,9 +1109,9 @@ impl View {
             #[allow(deprecated)]
             let leaf = unsafe { self.webview.serverTrust() }
                 .and_then(|trust| unsafe { trust.certificate_at_index(0) });
-            if let Some(certificate) = leaf.and_then(|leaf| {
-                crate::macos::certificate::summary(&unsafe { leaf.data() }.to_vec())
-            }) {
+            if let Some(certificate) =
+                leaf.and_then(|leaf| skiff::certificate::summary(&unsafe { leaf.data() }.to_vec()))
+            {
                 facts["certificate"] = certificate;
             }
         }
@@ -1304,11 +1308,9 @@ impl View {
     fn input(&self, input: &protocol::Input, mtm: MainThreadMarker) -> Result<(), &'static str> {
         let time = NSProcessInfo::processInfo().systemUptime();
         let window = self.panel.windowNumber();
+        input.check()?;
         match input {
             protocol::Input::Mouse { action, x, y, click_count, delta_x, delta_y } => {
-                if !protocol::allowed_point(*x, *y) {
-                    return Err("Invalid input point.");
-                }
                 let location = self.window_point(*x, *y);
                 if *action == protocol::MouseAction::Wheel {
                     return self.wheel(
@@ -1353,11 +1355,8 @@ impl View {
                 commands,
             } => {
                 let key = key.as_deref().unwrap_or_default();
-                let text = text.as_deref().filter(|text| text.chars().count() <= 16);
-                let characters = protocol::key_characters(key, text);
-                let unmodified = unmodified_text
-                    .as_deref()
-                    .filter(|text| !text.is_empty() && text.chars().count() <= 16)
+                let characters = protocol::key_characters(key, protocol::key_text(text));
+                let unmodified = protocol::key_text(unmodified_text)
                     .map_or_else(|| characters.clone(), str::to_string);
                 let key_code = code
                     .as_deref()
@@ -1372,19 +1371,12 @@ impl View {
                         &NSString::from_str(&characters), &NSString::from_str(&unmodified), false, key_code,
                     ).ok_or("Input event unavailable.")
                 };
-                let selectors = commands
-                    .iter()
-                    .flatten()
-                    .map(|command| {
-                        protocol::editing_selector(command).ok_or("Unsupported editing command.")
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
                 if matches!(action, protocol::KeyAction::Down | protocol::KeyAction::Char) {
                     let event = make(NSEventType::KeyDown)?;
                     self.webview.keyDown(&event);
-                    for selector in selectors {
+                    for command in commands.iter().flatten() {
                         let selector = objc2::runtime::Sel::register(
-                            &std::ffi::CString::new(selector).unwrap(),
+                            &std::ffi::CString::new(format!("{command}:")).unwrap(),
                         );
                         if self.webview.respondsToSelector(selector) {
                             let _: *mut AnyObject = unsafe {
@@ -1399,9 +1391,6 @@ impl View {
                 }
             }
             protocol::Input::Text { text } => {
-                if text.chars().count() > protocol::MAX_INPUT_TEXT_CHARS {
-                    return Err("Input text is too long.");
-                }
                 let text = NSString::from_str(text);
                 let _: () = unsafe { msg_send![&*self.webview, insertText: &*text] };
             }
@@ -1419,13 +1408,6 @@ impl View {
         delta_y: f64,
         mtm: MainThreadMarker,
     ) -> Result<(), &'static str> {
-        if !delta_x.is_finite()
-            || !delta_y.is_finite()
-            || delta_x.abs() > 1.0e5
-            || delta_y.abs() > 1.0e5
-        {
-            return Err("Invalid wheel delta.");
-        }
         // Positive DOM deltas scroll down/right; CoreGraphics wheel deltas are the reverse.
         let event = CGEvent::new_scroll_wheel_event2(
             None,
@@ -1807,6 +1789,17 @@ fn view_command(
             }
             view.placement.set(Placement { parent_shown: visible, ..view.placement.get() });
         }
+        // The parent is the app that started the helper, and takes the keyboard back.
+        "focus-host" => {
+            let parent = NSRunningApplication::runningApplicationWithProcessIdentifier(
+                std::os::unix::process::parent_id() as i32,
+            );
+            if let Some(parent) = parent {
+                NSApplication::sharedApplication(mtm).yieldActivationToApplication(&parent);
+                parent.activateWithOptions(NSApplicationActivationOptions::empty());
+            }
+            return Ok(None);
+        }
         "background" => {
             let enabled = command.enabled.ok_or("Background state is required.")?;
             view.placement.set(Placement { background: enabled, ..view.placement.get() });
@@ -1902,7 +1895,7 @@ fn view_command(
                     Some(view.frames.borrow().info(id).ok_or("No frame for given id found.")?)
                 }
             };
-            let program = protocol::Evaluation {
+            let program = evaluation::Evaluation {
                 expression,
                 guard: command.guard.as_deref(),
                 then: command.then.as_deref(),
@@ -1976,7 +1969,7 @@ fn content_world(
 fn evaluate(
     view: &View,
     id: u64,
-    program: protocol::Evaluation,
+    program: evaluation::Evaluation,
     frame: Option<&WKFrameInfo>,
     world: &WKContentWorld,
 ) {
@@ -2016,8 +2009,8 @@ struct Evaluation {
 }
 
 impl Evaluation {
-    fn program(&self) -> protocol::Evaluation<'_> {
-        protocol::Evaluation {
+    fn program(&self) -> evaluation::Evaluation<'_> {
+        evaluation::Evaluation {
             expression: &self.expression,
             guard: self.guard.as_deref(),
             then: self.then.as_deref(),
@@ -2089,11 +2082,12 @@ impl Evaluation {
                 if !matches!(stage, EvaluationStage::Script)
                     && protocol::async_result_lost(&error.domain().to_string(), error.code() as i64)
                 {
-                    return self.fail(protocol::RESULT_LOST);
+                    return self.fail(evaluation::RESULT_LOST);
                 }
             }
             let message = exception.unwrap_or_else(|| error.localizedDescription().to_string());
-            if matches!(stage, EvaluationStage::Expression) && protocol::compile_failed(&message) {
+            if matches!(stage, EvaluationStage::Expression) && evaluation::compile_failed(&message)
+            {
                 return self.run(EvaluationStage::Script, None);
             }
             return self.fail(&message);
@@ -2107,7 +2101,8 @@ impl Evaluation {
         let text = result
             .and_then(|result| result.downcast_ref::<NSString>())
             .map(|text| text.to_string());
-        if matches!(stage, EvaluationStage::Eval) && text.as_deref() == Some(protocol::EVAL_BLOCKED)
+        if matches!(stage, EvaluationStage::Eval)
+            && text.as_deref() == Some(evaluation::EVAL_BLOCKED)
         {
             return self.run(EvaluationStage::Expression, None);
         }
@@ -2165,22 +2160,9 @@ fn modifier_flags(mask: u32) -> NSEventModifierFlags {
 /// Captures a viewport rect with `takeSnapshot` and replies with base64 image data,
 /// drawn at the exact device-pixel size times `scale`.
 fn screenshot(view: &View, command: &Command, mtm: MainThreadMarker) -> Result<(), &'static str> {
-    let rect = command.rect.ok_or("A screenshot area is required.")?;
-    let png = match command.format.as_deref() {
-        None | Some("png") => true,
-        Some("jpeg") => false,
-        Some(_) => return Err("Unsupported screenshot format."),
-    };
-    let quality = command.quality.unwrap_or(75.0);
-    if !quality.is_finite() || !(0.0..=100.0).contains(&quality) {
-        return Err("Invalid screenshot quality.");
-    }
     let zoom = unsafe { view.webview.pageZoom() };
-    let device_scale = view.panel.backingScaleFactor() * zoom;
-    let (width, height) =
-        protocol::screenshot_pixels(&rect, device_scale, command.scale.unwrap_or(1.0))
-            .filter(|_| protocol::allowed_point(rect.x, rect.y))
-            .ok_or("Invalid screenshot area.")?;
+    let shot = protocol::Screenshot::new(command, view.panel.backingScaleFactor() * zoom)?;
+    let rect = shot.rect;
     let configuration = unsafe { WKSnapshotConfiguration::new(mtm) };
     unsafe {
         configuration.setRect(NSRect::new(
@@ -2192,7 +2174,9 @@ fn screenshot(view: &View, command: &Command, mtm: MainThreadMarker) -> Result<(
     let id = command.id;
     let completion = RcBlock::new(move |image: *mut NSImage, error: *mut NSError| {
         let encoded = match (unsafe { image.as_ref() }, unsafe { error.as_ref() }) {
-            (Some(image), None) => encode_image(image, width, height, png, quality / 100.0),
+            (Some(image), None) => {
+                encode_image(image, shot.width, shot.height, shot.png, shot.quality / 100.0)
+            }
             _ => None,
         };
         match encoded {

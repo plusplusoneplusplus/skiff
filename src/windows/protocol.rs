@@ -189,6 +189,29 @@ fn png_data_url(png: &[u8], limit: usize) -> Option<String> {
     Some(url)
 }
 
+/// Standard base64, as DevTools encodes binary values.
+pub fn base64_decode(text: &str) -> Option<Vec<u8>> {
+    let mut bytes = Vec::with_capacity(text.len() / 4 * 3);
+    let (mut bits, mut held) = (0u32, 0);
+    for symbol in text.trim_end_matches('=').bytes() {
+        let value = match symbol {
+            b'A'..=b'Z' => symbol - b'A',
+            b'a'..=b'z' => symbol - b'a' + 26,
+            b'0'..=b'9' => symbol - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        };
+        bits = bits << 6 | u32::from(value);
+        held += 6;
+        if held >= 8 {
+            held -= 8;
+            bytes.push((bits >> held) as u8);
+        }
+    }
+    Some(bytes)
+}
+
 /// Documents a view may show: pages, and the blank one a new window starts with, which
 /// WebView2 reports without an address.
 pub fn allowed_document(url: &str) -> bool {
@@ -236,6 +259,8 @@ mod tests {
         assert_eq!(favicon_data_url(&padded).unwrap(), "data:image/png;base64,iVBORw0KGgr/");
         padded.push(0x00);
         assert_eq!(favicon_data_url(&padded).unwrap(), "data:image/png;base64,iVBORw0KGgr/AA==");
+        assert_eq!(base64_decode("iVBORw0KGgr/AA=="), Some(padded.clone()));
+        assert_eq!(base64_decode("not base64"), None);
         assert_eq!(favicon_data_url(&[]), None);
         assert_eq!(favicon_data_url(b"<svg onload=alert(1)>"), None);
         let mut large = png.to_vec();

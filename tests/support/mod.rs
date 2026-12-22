@@ -30,7 +30,12 @@ mod platform {
         Win32::{
             Foundation::{HWND, POINT},
             Graphics::Gdi::ClientToScreen,
-            UI::WindowsAndMessaging::*,
+            UI::{
+                HiDpi::{
+                    SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+                },
+                WindowsAndMessaging::*,
+            },
         },
     };
 
@@ -40,6 +45,8 @@ mod platform {
     impl Parent {
         pub fn new() -> Self {
             unsafe {
+                // Like the desktop app. WebView2 refuses a profile whose windows differ in this.
+                let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
                 let window = CreateWindowExW(
                     Default::default(),
                     w!("STATIC"),
@@ -279,19 +286,10 @@ impl Helper {
     /// The JSON value of an expression in the page's own world.
     #[track_caller]
     pub fn evaluate(&mut self, view: &str, expression: &str) -> Value {
-        if cfg!(windows) {
-            let result = self.ok(json!({
-                "op": "cdp", "viewId": view, "method": "Runtime.evaluate",
-                "params": { "expression": expression, "returnByValue": true, "awaitPromise": true, "userGesture": true }
-            }));
-            assert!(result.get("exceptionDetails").is_none(), "{expression} -> {result}");
-            result["result"]["value"].clone()
-        } else {
-            self.ok(json!({
-                "op": "evaluate", "viewId": view, "world": "page", "expression": expression
-            }))["value"]
-                .clone()
-        }
+        self.ok(json!({
+            "op": "evaluate", "viewId": view, "world": "page", "expression": expression
+        }))["value"]
+            .clone()
     }
 
     /// Polls an expression until it is true.

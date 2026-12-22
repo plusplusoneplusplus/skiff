@@ -249,6 +249,44 @@ pub enum Input {
 
 pub const MAX_INPUT_TEXT_CHARS: usize = 65_536;
 
+impl Input {
+    pub fn check(&self) -> Result<(), &'static str> {
+        let fits =
+            |text: &Option<String>| text.as_deref().is_none_or(|text| text.chars().count() <= 32);
+        match self {
+            Input::Mouse { x, y, .. } if !allowed_point(*x, *y) => Err("Invalid input point."),
+            Input::Mouse { delta_x, delta_y, .. } => [delta_x, delta_y]
+                .into_iter()
+                .flatten()
+                .all(|delta| delta.is_finite() && delta.abs() <= 1.0e5)
+                .then_some(())
+                .ok_or("Invalid wheel delta."),
+            Input::Key { key, code, commands, .. } => {
+                if !fits(key) || !fits(code) {
+                    return Err("Invalid key.");
+                }
+                let mut commands = commands.iter().flatten();
+                commands
+                    .all(|command| EDITING_COMMANDS.contains(&command.as_str()))
+                    .then_some(())
+                    .ok_or("Unsupported editing command.")
+            }
+            Input::Text { text } => (text.chars().count() <= MAX_INPUT_TEXT_CHARS)
+                .then_some(())
+                .ok_or("Input text is too long."),
+        }
+    }
+}
+
+/// Editing commands a key may perform (`commands`), whatever keys the system binds to them.
+/// Keys that edit by themselves, such as Backspace, need none.
+pub const EDITING_COMMANDS: [&str; 6] = ["selectAll", "copy", "cut", "paste", "undo", "redo"];
+
+/// Text a key event may type; anything longer goes through `text` input.
+pub fn key_text(text: &Option<String>) -> Option<&str> {
+    text.as_deref().filter(|text| !text.is_empty() && text.chars().count() <= 16)
+}
+
 pub fn allowed_point(x: f64, y: f64) -> bool {
     x.is_finite() && y.is_finite() && (-1.0e6..=1.0e6).contains(&x) && (-1.0e6..=1.0e6).contains(&y)
 }
@@ -259,6 +297,40 @@ pub fn allowed_world(name: &str) -> bool {
         && !name.is_empty()
         && name.len() <= 128
         && name.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.' | b':'))
+}
+
+/// A checked `screenshot` command.
+#[derive(Debug, PartialEq)]
+pub struct Screenshot {
+    pub rect: Bounds,
+    /// Output size in pixels.
+    pub width: usize,
+    pub height: usize,
+    pub scale: f64,
+    pub png: bool,
+    /// JPEG quality, 0–100.
+    pub quality: f64,
+}
+
+impl Screenshot {
+    /// `device_scale` is the view's pixel ratio: output pixels per CSS pixel at scale 1.
+    pub fn new(command: &Command, device_scale: f64) -> Result<Self, &'static str> {
+        let rect = command.rect.ok_or("A screenshot area is required.")?;
+        let png = match command.format.as_deref() {
+            None | Some("png") => true,
+            Some("jpeg") => false,
+            Some(_) => return Err("Unsupported screenshot format."),
+        };
+        let quality = command.quality.unwrap_or(75.0);
+        if !(0.0..=100.0).contains(&quality) {
+            return Err("Invalid screenshot quality.");
+        }
+        let scale = command.scale.unwrap_or(1.0);
+        let (width, height) = screenshot_pixels(&rect, device_scale, scale)
+            .filter(|_| allowed_point(rect.x, rect.y))
+            .ok_or("Invalid screenshot area.")?;
+        Ok(Self { rect, width, height, scale, png, quality })
+    }
 }
 
 /// Validated screenshot output size in pixels for a viewport rect.
@@ -630,6 +702,19 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(command.input, Some(Input::Text { text: "hi".into() }));
+        let text = |chars: usize| Input::Text { text: "x".repeat(chars) };
+        assert!(text(MAX_INPUT_TEXT_CHARS).check().is_ok());
+        assert!(text(MAX_INPUT_TEXT_CHARS + 1).check().is_err());
+        for (input, valid) in [
+            (r#"{"kind":"mouse","type":"wheel","x":1,"y":1,"deltaY":-300}"#, true),
+            (r#"{"kind":"mouse","type":"wheel","x":1,"y":1,"deltaY":1e6}"#, false),
+            (r#"{"kind":"mouse","type":"move","x":1e7,"y":1}"#, false),
+            (r#"{"kind":"key","type":"down","key":"a","commands":["selectAll"]}"#, true),
+            (r#"{"kind":"key","type":"down","key":"a","commands":["terminate"]}"#, false),
+        ] {
+            let input: Input = serde_json::from_str(input).unwrap();
+            assert_eq!(input.check().is_ok(), valid, "{input:?}");
+        }
         for invalid in [
             &br#"{"id":4,"op":"input","input":{"kind":"mouse","type":"drag","x":1,"y":1}}
 "#[..],
@@ -829,6 +914,19 @@ mod tests {
         assert_eq!(screenshot_pixels(&Bounds { width: 0.0, ..rect }, 2.0, 1.0), None);
         let huge = Bounds { x: 0.0, y: 0.0, width: 8000.0, height: 8000.0 };
         assert_eq!(screenshot_pixels(&huge, 1.0, 1.0), None);
+        let shot = |format: Option<&str>, quality| {
+            let format = format.map(str::to_string);
+            Screenshot::new(
+                &Command { rect: Some(rect), format, quality, ..Command::default() },
+                2.0,
+            )
+        };
+        let plain = shot(None, None).unwrap();
+        assert!(plain.png && (plain.width, plain.height) == (200, 100));
+        assert!(!shot(Some("jpeg"), Some(50.0)).unwrap().png);
+        assert!(shot(Some("webp"), None).is_err());
+        assert!(shot(None, Some(f64::NAN)).is_err());
+        assert!(Screenshot::new(&Command::default(), 1.0).is_err());
     }
 
     #[test]
